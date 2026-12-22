@@ -6,6 +6,8 @@ local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local HttpService = game:GetService("HttpService")
 local SoundService = game:GetService("SoundService")
+local Lighting = game:GetService("Lighting")
+local Stats = game:GetService("Stats")
 local CoreGui = game:GetService("CoreGui")
 local Workspace = game:GetService("Workspace")
 
@@ -34,6 +36,7 @@ local MEDIA_URLS = {
 	loading = "https://raw.githubusercontent.com/JooJxNinja/KURANOVAV-ID/refs/heads/main/2ccd722d3c8079ed53fff1491050c980.png",
 	header = "https://raw.githubusercontent.com/JooJxNinja/KURANOVAV-ID/f2e9b2b9cca17d9c85c7240caf440db12bd84433/file_000000006bb8820e9d192c5248d70214.png",
 	bg = "https://raw.githubusercontent.com/JooJxNinja/KURANOVAV-ID/57aa08660e54550ecdd485b2b2181c3ff321424d/Screenshot_20261221_164324_File%20Manager%20%2B.jpg",
+	toggle = "https://raw.githubusercontent.com/JooJxNinja/Fotos/refs/heads/main/Screenshot_20261222_150946_TikTok.jpg",
 }
 
 local FOLDER_NAME = "DOXX_HUBER_ASSETS"
@@ -143,12 +146,14 @@ local ASSETS = {
 	loading = loadAssetImage("loading", "loading.png", ""),
 	header = loadAssetImage("header", "header.png", ""),
 	bg = loadAssetImage("bg", "bg_float.png", ""),
+	toggle = loadAssetImage("toggle", "toggle_btn.jpg", ""),
 }
 
 local Config = {
 	autoConfig = true,
 	cleanSoundAuto = false,
 	disableEffects = false,
+	fpsBoost = false,
 	infiniteJump = false,
 	toggleKey = "K",
 	emoteKeybinds = {},
@@ -221,7 +226,10 @@ end
 
 local function round(parent, radius)
 	local c = Instance.new("UICorner")
-	c.CornerRadius = UDim.new(0, radius or 8)
+	c.CornerRadius = radius or UDim.new(0, 8)
+	if typeof(radius) == "number" then
+		c.CornerRadius = UDim.new(0, radius)
+	end
 	c.Parent = parent
 	return c
 end
@@ -242,11 +250,11 @@ local function applyStretchedBg(parent, imageAsset, transparency, cornerRadius)
 	img.Name = "StretchedBg"
 	img.AnchorPoint = Vector2.new(0.5, 0.5)
 	img.Position = UDim2.new(0.5, 0, 0.5, 0)
-	img.Size = UDim2.new(1.55, 0, 1.06, 0)
+	img.Size = UDim2.new(1.65, 0, 1.08, 0)
 	img.BackgroundTransparency = 1
 	img.Image = imageAsset
 	img.ScaleType = Enum.ScaleType.Stretch
-	img.ImageTransparency = transparency or 0.42
+	img.ImageTransparency = transparency or 0.2
 	img.ZIndex = math.max(1, parent.ZIndex - 1)
 	img.Parent = parent
 	if cornerRadius then
@@ -486,6 +494,7 @@ mainWindow.Name = "MainWindow"
 mainWindow.Size = UDim2.new(0, 560, 0, 390)
 mainWindow.Position = UDim2.new(Config.mainPos[1], Config.mainPos[2], Config.mainPos[3], Config.mainPos[4])
 mainWindow.BackgroundColor3 = THEME.Bg
+mainWindow.BackgroundTransparency = 0.25
 mainWindow.BorderSizePixel = 0
 mainWindow.Visible = false
 mainWindow.ClipsDescendants = true
@@ -494,11 +503,11 @@ mainWindow.Parent = screenGui
 round(mainWindow, 14)
 stroke(mainWindow, THEME.Border, 1.5, 0.2)
 
-local windowBgImg = applyStretchedBg(mainWindow, ASSETS.bg, 0.48, 14)
+local windowBgImg = applyStretchedBg(mainWindow, ASSETS.bg, 0.2, 14)
 local windowBgTint = Instance.new("Frame")
 windowBgTint.Size = UDim2.new(1, 0, 1, 0)
 windowBgTint.BackgroundColor3 = Color3.fromRGB(10, 10, 12)
-windowBgTint.BackgroundTransparency = 0.56
+windowBgTint.BackgroundTransparency = 0.82
 windowBgTint.BorderSizePixel = 0
 windowBgTint.ZIndex = 15
 windowBgTint.Parent = mainWindow
@@ -512,7 +521,7 @@ local topBar = Instance.new("Frame")
 topBar.Name = "TopBar"
 topBar.Size = UDim2.new(1, 0, 0, 54)
 topBar.BackgroundColor3 = THEME.Panel
-topBar.BackgroundTransparency = 0.12
+topBar.BackgroundTransparency = 0.28
 topBar.BorderSizePixel = 0
 topBar.ZIndex = 18
 topBar.Parent = mainWindow
@@ -522,7 +531,7 @@ local topCover = Instance.new("Frame")
 topCover.Size = UDim2.new(1, 0, 0, 14)
 topCover.Position = UDim2.new(0, 0, 1, -14)
 topCover.BackgroundColor3 = THEME.Panel
-topCover.BackgroundTransparency = 0.12
+topCover.BackgroundTransparency = 0.28
 topCover.BorderSizePixel = 0
 topCover.ZIndex = 18
 topCover.Parent = topBar
@@ -540,7 +549,7 @@ round(logoIcon, 9)
 stroke(logoIcon, THEME.White, 1, 0.35)
 
 local brandTitle = Instance.new("TextLabel")
-brandTitle.Size = UDim2.new(0, 220, 0, 22)
+brandTitle.Size = UDim2.new(0, 200, 0, 22)
 brandTitle.Position = UDim2.new(0, 54, 0, 8)
 brandTitle.BackgroundTransparency = 1
 brandTitle.Font = Enum.Font.GothamBlack
@@ -552,7 +561,7 @@ brandTitle.ZIndex = 19
 brandTitle.Parent = topBar
 
 local brandSub = Instance.new("TextLabel")
-brandSub.Size = UDim2.new(0, 380, 0, 16)
+brandSub.Size = UDim2.new(0, 260, 0, 16)
 brandSub.Position = UDim2.new(0, 55, 0, 30)
 brandSub.BackgroundTransparency = 1
 brandSub.Font = Enum.Font.GothamMedium
@@ -563,33 +572,72 @@ brandSub.TextXAlignment = Enum.TextXAlignment.Left
 brandSub.ZIndex = 19
 brandSub.Parent = topBar
 
-local serverCountBadge = Instance.new("TextLabel")
-serverCountBadge.AnchorPoint = Vector2.new(1, 0.5)
-serverCountBadge.Position = UDim2.new(1, -14, 0.5, 0)
-serverCountBadge.Size = UDim2.new(0, 96, 0, 26)
-serverCountBadge.BackgroundColor3 = THEME.PanelAlt
-serverCountBadge.Font = Enum.Font.GothamBold
-serverCountBadge.TextSize = 11
-serverCountBadge.TextColor3 = THEME.White
-serverCountBadge.ZIndex = 19
-serverCountBadge.Parent = topBar
-round(serverCountBadge, 7)
-stroke(serverCountBadge, THEME.Border, 1, 0.3)
+local statsBadge = Instance.new("TextLabel")
+statsBadge.AnchorPoint = Vector2.new(1, 0.5)
+statsBadge.Position = UDim2.new(1, -12, 0.5, 0)
+statsBadge.Size = UDim2.new(0, 186, 0, 28)
+statsBadge.BackgroundColor3 = THEME.PanelAlt
+statsBadge.BackgroundTransparency = 0.2
+statsBadge.Font = Enum.Font.GothamBold
+statsBadge.TextSize = 10
+statsBadge.TextColor3 = THEME.White
+statsBadge.ZIndex = 19
+statsBadge.Parent = topBar
+round(statsBadge, 7)
+stroke(statsBadge, THEME.Border, 1, 0.3)
+
+local floatToggleBtn = nil
+local function syncToggleButtonForDevice()
+	if desktopMode then
+		if floatToggleBtn then
+			floatToggleBtn.Visible = false
+		end
+		return
+	end
+	local btnSize = tabletMode and 72 or 64
+	if not floatToggleBtn then
+		floatToggleBtn = Instance.new("ImageButton")
+		floatToggleBtn.Name = "MainFloatToggle"
+		floatToggleBtn.BackgroundColor3 = THEME.Panel
+		floatToggleBtn.BorderSizePixel = 0
+		floatToggleBtn.AutoButtonColor = false
+		floatToggleBtn.Image = ASSETS.toggle
+		floatToggleBtn.ScaleType = Enum.ScaleType.Crop
+		floatToggleBtn.ZIndex = 30
+		floatToggleBtn.Parent = screenGui
+		round(floatToggleBtn, UDim.new(1, 0))
+		stroke(floatToggleBtn, THEME.White, 2, 0.15)
+		pressScale(floatToggleBtn, 0.9)
+
+		makeSingleTouchDraggable(floatToggleBtn, { floatToggleBtn }, function()
+			setWindowOpen(not windowOpen)
+		end, function(pos)
+			Config.toggleBtnPos = { pos.X.Scale, pos.X.Offset, pos.Y.Scale, pos.Y.Offset }
+			if Config.autoConfig then saveConfig() end
+		end)
+	end
+	floatToggleBtn.Size = UDim2.new(0, btnSize, 0, btnSize)
+	floatToggleBtn.Position = UDim2.new(Config.toggleBtnPos[1], Config.toggleBtnPos[2], Config.toggleBtnPos[3], Config.toggleBtnPos[4])
+	floatToggleBtn.Visible = true
+end
+
+local currentFps = 60
+local currentPing = 0
 
 local function refreshHeaderInfo()
+	local prevDesktop = desktopMode
 	deviceLabel, desktopMode, tabletMode = detectDeviceMode()
 	local count = #Players:GetPlayers()
-	serverCountBadge.Text = "Players: " .. tostring(count)
+	statsBadge.Text = string.format("P:%d | FPS:%d | %dms", count, currentFps, currentPing)
 	if desktopMode then
-		brandSub.Text = deviceLabel .. "  |  KEY: " .. Config.toggleKey
+		brandSub.Text = deviceLabel .. " MODE  |  KEY: " .. Config.toggleKey
 	else
 		brandSub.Text = deviceLabel .. " MODE"
 	end
+	if prevDesktop ~= desktopMode then
+		syncToggleButtonForDevice()
+	end
 end
-
-refreshHeaderInfo()
-track(Players.PlayerAdded:Connect(refreshHeaderInfo))
-track(Players.PlayerRemoving:Connect(refreshHeaderInfo))
 
 local function updateResponsiveLayout()
 	local cam = Workspace.CurrentCamera
@@ -604,14 +652,42 @@ local function updateResponsiveLayout()
 	end
 end
 
+syncToggleButtonForDevice()
 updateResponsiveLayout()
 track(Camera:GetPropertyChangedSignal("ViewportSize"):Connect(updateResponsiveLayout))
+track(UserInputService.LastInputTypeChanged:Connect(refreshHeaderInfo))
+track(Players.PlayerAdded:Connect(refreshHeaderInfo))
+track(Players.PlayerRemoving:Connect(refreshHeaderInfo))
+
+local fpsFrames = 0
+local fpsAccum = 0
+track(RunService.RenderStepped:Connect(function(dt)
+	fpsFrames += 1
+	fpsAccum += dt
+	if fpsAccum >= 0.4 then
+		currentFps = math.floor((fpsFrames / fpsAccum) + 0.5)
+		fpsFrames = 0
+		fpsAccum = 0
+		local okPing, pingVal = pcall(function()
+			local net = Stats.Network
+			local item = net and net.ServerStatsItem and net.ServerStatsItem:FindFirstChild("Data Ping")
+			if item then
+				return tonumber(string.match(item:GetValueString(), "%d+")) or 0
+			end
+			return 0
+		end)
+		if okPing and pingVal then
+			currentPing = pingVal
+		end
+		refreshHeaderInfo()
+	end
+end))
 
 local sidebar = Instance.new("Frame")
 sidebar.Size = UDim2.new(0, 124, 1, -64)
 sidebar.Position = UDim2.new(0, 8, 0, 60)
 sidebar.BackgroundColor3 = THEME.Panel
-sidebar.BackgroundTransparency = 0.35
+sidebar.BackgroundTransparency = 0.45
 sidebar.BorderSizePixel = 0
 sidebar.ZIndex = 17
 sidebar.Parent = mainWindow
@@ -635,7 +711,7 @@ contentArea.ZIndex = 17
 contentArea.Parent = mainWindow
 
 local windowOpen = false
-local function setWindowOpen(state)
+function setWindowOpen(state)
 	windowOpen = state
 	updateResponsiveLayout()
 	if windowOpen then
@@ -664,42 +740,6 @@ makeSingleTouchDraggable(mainWindow, { topBar }, nil, function(pos)
 	Config.mainPos = { pos.X.Scale, pos.X.Offset, pos.Y.Scale, pos.Y.Offset }
 	if Config.autoConfig then saveConfig() end
 end)
-
-local floatToggleBtn = nil
-if not desktopMode then
-	local btnSize = tabletMode and 72 or 64
-	floatToggleBtn = Instance.new("TextButton")
-	floatToggleBtn.Name = "MainFloatToggle"
-	floatToggleBtn.Size = UDim2.new(0, btnSize, 0, btnSize)
-	floatToggleBtn.Position = UDim2.new(Config.toggleBtnPos[1], Config.toggleBtnPos[2], Config.toggleBtnPos[3], Config.toggleBtnPos[4])
-	floatToggleBtn.BackgroundColor3 = THEME.Panel
-	floatToggleBtn.Text = ""
-	floatToggleBtn.AutoButtonColor = false
-	floatToggleBtn.ClipsDescendants = true
-	floatToggleBtn.ZIndex = 30
-	floatToggleBtn.Parent = screenGui
-	round(floatToggleBtn, btnSize / 2)
-	stroke(floatToggleBtn, THEME.White, 2, 0.2)
-	pressScale(floatToggleBtn, 0.9)
-
-	local toggleImg = Instance.new("ImageLabel")
-	toggleImg.Size = UDim2.new(1.55, 0, 1.06, 0)
-	toggleImg.AnchorPoint = Vector2.new(0.5, 0.5)
-	toggleImg.Position = UDim2.new(0.5, 0, 0.5, 0)
-	toggleImg.BackgroundTransparency = 1
-	toggleImg.Image = ASSETS.bg
-	toggleImg.ScaleType = Enum.ScaleType.Stretch
-	toggleImg.ZIndex = 31
-	toggleImg.Parent = floatToggleBtn
-	round(toggleImg, btnSize / 2)
-
-	makeSingleTouchDraggable(floatToggleBtn, { floatToggleBtn }, function()
-		setWindowOpen(not windowOpen)
-	end, function(pos)
-		Config.toggleBtnPos = { pos.X.Scale, pos.X.Offset, pos.Y.Scale, pos.Y.Offset }
-		if Config.autoConfig then saveConfig() end
-	end)
-end
 
 local tabs = {}
 local currentTabName = nil
@@ -780,7 +820,7 @@ local function makeButton(parent, text, order, callback)
 	local btn = Instance.new("TextButton")
 	btn.Size = UDim2.new(1, 0, 0, 36)
 	btn.BackgroundColor3 = THEME.PanelAlt
-	btn.BackgroundTransparency = 0.15
+	btn.BackgroundTransparency = 0.25
 	btn.Text = text
 	btn.Font = Enum.Font.GothamBold
 	btn.TextSize = 12
@@ -801,7 +841,7 @@ local function makeToggle(parent, text, initial, order, callback)
 	local row = Instance.new("TextButton")
 	row.Size = UDim2.new(1, 0, 0, 38)
 	row.BackgroundColor3 = THEME.PanelAlt
-	row.BackgroundTransparency = 0.15
+	row.BackgroundTransparency = 0.25
 	row.Text = ""
 	row.AutoButtonColor = false
 	row.LayoutOrder = order or 0
@@ -870,7 +910,7 @@ local function makeInputRow(parent, labelText, placeholder, initialText, order, 
 	local boxFrame = Instance.new("Frame")
 	boxFrame.Size = UDim2.new(1, 0, 0, 42)
 	boxFrame.BackgroundColor3 = THEME.PanelAlt
-	boxFrame.BackgroundTransparency = 0.15
+	boxFrame.BackgroundTransparency = 0.25
 	boxFrame.BorderSizePixel = 0
 	boxFrame.LayoutOrder = order or 0
 	boxFrame.ZIndex = 19
@@ -968,19 +1008,55 @@ local emoteSections = {
 }
 
 local activeFloatEmotes = {}
-local emoteLoopThreads = {}
+local emoteLoopTokens = {}
 local emoteRowUpdaters = {}
+
+local function monitorEmoteLoop(emoteName, command, token)
+	task.spawn(function()
+		while Config.emoteLoops[emoteName] and emoteLoopTokens[emoteName] == token do
+			local char = LocalPlayer.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			local animator = hum and hum:FindFirstChildOfClass("Animator")
+			local activeTracks = {}
+			if animator then
+				for _, tr in ipairs(animator:GetPlayingAnimationTracks()) do
+					table.insert(activeTracks, tr)
+				end
+			end
+			if #activeTracks > 0 then
+				local finished = false
+				local conns = {}
+				for _, tr in ipairs(activeTracks) do
+					table.insert(conns, tr.Stopped:Connect(function()
+						finished = true
+					end))
+				end
+				local waited = 0
+				while not finished and waited < 6 and Config.emoteLoops[emoteName] and emoteLoopTokens[emoteName] == token do
+					task.wait(0.15)
+					waited += 0.15
+				end
+				for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+			else
+				task.wait(1.8)
+			end
+			if Config.emoteLoops[emoteName] and emoteLoopTokens[emoteName] == token then
+				executeEmote(command)
+				task.wait(0.45)
+			end
+		end
+	end)
+end
 
 local function setEmoteLoop(emoteName, command, enabled)
 	Config.emoteLoops[emoteName] = enabled
-	emoteLoopThreads[emoteName] = nil
 	if enabled then
-		task.spawn(function()
-			while Config.emoteLoops[emoteName] do
-				executeEmote(command)
-				task.wait(2.4)
-			end
-		end)
+		local token = (emoteLoopTokens[emoteName] or 0) + 1
+		emoteLoopTokens[emoteName] = token
+		executeEmote(command)
+		monitorEmoteLoop(emoteName, command, token)
+	else
+		emoteLoopTokens[emoteName] = (emoteLoopTokens[emoteName] or 0) + 1
 	end
 	if emoteRowUpdaters[emoteName] then
 		emoteRowUpdaters[emoteName]()
@@ -1013,7 +1089,7 @@ local function createFloatingEmoteButton(emote, customPos)
 	local cam = Workspace.CurrentCamera
 	local vp = cam and cam.ViewportSize or Vector2.new(800, 600)
 	local pos = customPos and UDim2.new(customPos[1], customPos[2], customPos[3], customPos[4])
-		or UDim2.new(0, math.clamp(120 + (math.random(0, 120)), 16, vp.X - 100), 0, 140)
+		or UDim2.new(0, math.clamp(120 + math.random(0, 120), 16, vp.X - 100), 0, 140)
 
 	local floatFrame = Instance.new("Frame")
 	floatFrame.Name = "FloatEmote_" .. emote.name
@@ -1083,7 +1159,7 @@ for _, sec in ipairs(emoteSections) do
 		local row = Instance.new("Frame")
 		row.Size = UDim2.new(1, 0, 0, 44)
 		row.BackgroundColor3 = THEME.PanelAlt
-		row.BackgroundTransparency = 0.15
+		row.BackgroundTransparency = 0.25
 		row.BorderSizePixel = 0
 		row.LayoutOrder = danceOrder
 		row.ZIndex = 19
@@ -1270,7 +1346,7 @@ local function attachTargetEffect(character)
 	hl.Parent = character
 	targetHighlight = hl
 
-	if Config.disableEffects then return end
+	if Config.disableEffects or Config.fpsBoost then return end
 
 	local function emitter(color, emission, rate)
 		local p = Instance.new("ParticleEmitter")
@@ -1818,6 +1894,58 @@ local function setCleanSoundAuto(enabled)
 	if Config.autoConfig then saveConfig() end
 end
 
+local function stripVisualEffect(obj)
+	if obj:IsA("Smoke") or obj:IsA("Fire") or obj:IsA("Sparkles") or obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") then
+		pcall(function() obj.Enabled = false end)
+	elseif obj:IsA("Decal") or obj:IsA("Texture") then
+		pcall(function() obj.Transparency = 1 end)
+	elseif obj:IsA("BasePart") then
+		pcall(function()
+			obj.Material = Enum.Material.SmoothPlastic
+			obj.CastShadow = false
+		end)
+	end
+end
+
+local fpsWatchConn = nil
+local function applyFpsBoost(enabled)
+	Config.fpsBoost = enabled
+	if fpsWatchConn then
+		fpsWatchConn:Disconnect()
+		fpsWatchConn = nil
+	end
+	if enabled then
+		pcall(function()
+			Lighting.GlobalShadows = false
+			Lighting.FogEnd = 100000
+			Lighting.FogStart = 99999
+			for _, c in ipairs(Lighting:GetChildren()) do
+				if c:IsA("Atmosphere") or c:IsA("BloomEffect") or c:IsA("SunRaysEffect") or c:IsA("DepthOfFieldEffect") then
+					c.Enabled = false
+				end
+			end
+		end)
+		for _, obj in ipairs(Workspace:GetDescendants()) do
+			stripVisualEffect(obj)
+		end
+		fpsWatchConn = Workspace.DescendantAdded:Connect(function(obj)
+			if Config.fpsBoost then
+				task.defer(function() stripVisualEffect(obj) end)
+			end
+		end)
+	else
+		pcall(function()
+			Lighting.GlobalShadows = true
+			for _, c in ipairs(Lighting:GetChildren()) do
+				if c:IsA("Atmosphere") or c:IsA("BloomEffect") or c:IsA("SunRaysEffect") or c:IsA("DepthOfFieldEffect") then
+					c.Enabled = true
+				end
+			end
+		end)
+	end
+	if Config.autoConfig then saveConfig() end
+end
+
 local function applyEffectsMode(disabled)
 	Config.disableEffects = disabled
 	if disabled then
@@ -1833,7 +1961,7 @@ local function applyEffectsMode(disabled)
 		end
 	else
 		if loadingImg then loadingImg.ImageTransparency = 0.25 end
-		if windowBgImg then windowBgImg.ImageTransparency = 0.48 end
+		if windowBgImg then windowBgImg.ImageTransparency = 0.2 end
 		for _, p in ipairs(targetParticles) do
 			pcall(function() p.Enabled = true end)
 		end
@@ -1861,16 +1989,20 @@ makeInputRow(pageConfig, "Tecla Abrir/Fechar", "Padrão: K", Config.toggleKey, 4
 	if Config.autoConfig then saveConfig() end
 end)
 
-makeSection(pageConfig, "Áudio & Performance", 5)
-makeToggle(pageConfig, "Clean Sound Auto (Sem VC)", Config.cleanSoundAuto, 6, function(v)
+makeSection(pageConfig, "FPS Boost & Performance", 5)
+local fpsBoostToggle = makeToggle(pageConfig, "FPS Boost (NoFog / Sem Textura)", Config.fpsBoost, 6, function(v)
+	applyFpsBoost(v)
+end)
+
+makeToggle(pageConfig, "Clean Sound Auto (Sem VC)", Config.cleanSoundAuto, 7, function(v)
 	setCleanSoundAuto(v)
 end)
 
-makeToggle(pageConfig, "Remover Brilhos / Efeitos", Config.disableEffects, 7, function(v)
+makeToggle(pageConfig, "Remover Brilhos / Efeitos", Config.disableEffects, 8, function(v)
 	applyEffectsMode(v)
 end)
 
-makeButton(pageConfig, "Salvar Config Agora", 8, function()
+makeButton(pageConfig, "Salvar Config Agora", 9, function()
 	saveConfig()
 	notify("Config salva em JSON", 2)
 end)
@@ -1900,12 +2032,16 @@ end))
 if Config.cleanSoundAuto then
 	setCleanSoundAuto(true)
 end
+if Config.fpsBoost then
+	applyFpsBoost(true)
+end
 if Config.disableEffects then
 	applyEffectsMode(true)
 end
 followEspToggle.set(Config.followEsp)
 speedToggle.set(Config.speedActive)
 infJumpToggle.set(Config.infiniteJump)
+fpsBoostToggle.set(Config.fpsBoost)
 
 for emoteName, isLooping in pairs(Config.emoteLoops) do
 	if isLooping and emoteKeyMap[emoteName] then
@@ -1929,9 +2065,11 @@ end
 local function cleanup()
 	stopFollow()
 	for k in pairs(Config.emoteLoops) do
-		emoteLoopThreads[k] = nil
+		Config.emoteLoops[k] = false
+		emoteLoopTokens[k] = (emoteLoopTokens[k] or 0) + 1
 	end
 	if soundWatchConn then soundWatchConn:Disconnect() end
+	if fpsWatchConn then fpsWatchConn:Disconnect() end
 	for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
 	disconnectTarget()
 	clearTargetEffect()
