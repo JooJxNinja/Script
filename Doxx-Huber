@@ -369,57 +369,63 @@ end
 local loadingFrame = Instance.new("Frame")
 loadingFrame.Name = "LoadingScreen"
 loadingFrame.Size = UDim2.new(1, 0, 1, 0)
-loadingFrame.BackgroundColor3 = THEME.Bg
+loadingFrame.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
 loadingFrame.BorderSizePixel = 0
 loadingFrame.ZIndex = 200
 loadingFrame.Parent = screenGui
 
+local loadingCard = Instance.new("Frame")
+loadingCard.AnchorPoint = Vector2.new(0.5, 0.5)
+loadingCard.Position = UDim2.new(0.5, 0, 0.45, 0)
+loadingCard.Size = UDim2.new(0, 176, 0, 176)
+loadingCard.BackgroundColor3 = Color3.fromRGB(246, 246, 248)
+loadingCard.BorderSizePixel = 0
+loadingCard.ClipsDescendants = true
+loadingCard.ZIndex = 201
+loadingCard.Parent = loadingFrame
+round(loadingCard, 28)
+stroke(loadingCard, Color3.fromRGB(210, 210, 218), 1.5, 0.1)
+
 local loadingImg = Instance.new("ImageLabel")
+loadingImg.AnchorPoint = Vector2.new(0.5, 0.5)
+loadingImg.Position = UDim2.new(0.5, 0, 0.5, 0)
 loadingImg.Size = UDim2.new(1, 0, 1, 0)
 loadingImg.BackgroundTransparency = 1
 loadingImg.Image = ASSETS.loading
 loadingImg.ScaleType = Enum.ScaleType.Crop
-loadingImg.ImageTransparency = 0.25
-loadingImg.ZIndex = 201
-loadingImg.Parent = loadingFrame
-
-local loadingOverlay = Instance.new("Frame")
-loadingOverlay.Size = UDim2.new(1, 0, 1, 0)
-loadingOverlay.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-loadingOverlay.BackgroundTransparency = 0.45
-loadingOverlay.BorderSizePixel = 0
-loadingOverlay.ZIndex = 202
-loadingOverlay.Parent = loadingFrame
+loadingImg.ImageTransparency = 0
+loadingImg.ZIndex = 202
+loadingImg.Parent = loadingCard
 
 local loadingTitle = Instance.new("TextLabel")
 loadingTitle.AnchorPoint = Vector2.new(0.5, 0.5)
-loadingTitle.Position = UDim2.new(0.5, 0, 0.46, 0)
-loadingTitle.Size = UDim2.new(0, 320, 0, 44)
+loadingTitle.Position = UDim2.new(0.5, 0, 0.65, 0)
+loadingTitle.Size = UDim2.new(0, 340, 0, 36)
 loadingTitle.BackgroundTransparency = 1
 loadingTitle.Font = Enum.Font.GothamBlack
 loadingTitle.Text = "DOXX HUBER"
-loadingTitle.TextSize = 32
-loadingTitle.TextColor3 = THEME.White
+loadingTitle.TextSize = 28
+loadingTitle.TextColor3 = Color3.fromRGB(16, 16, 20)
 loadingTitle.ZIndex = 203
 loadingTitle.Parent = loadingFrame
 
 local barBg = Instance.new("Frame")
 barBg.AnchorPoint = Vector2.new(0.5, 0.5)
-barBg.Position = UDim2.new(0.5, 0, 0.54, 0)
-barBg.Size = UDim2.new(0, 220, 0, 5)
-barBg.BackgroundColor3 = THEME.PanelAlt
+barBg.Position = UDim2.new(0.5, 0, 0.72, 0)
+barBg.Size = UDim2.new(0, 220, 0, 6)
+barBg.BackgroundColor3 = Color3.fromRGB(224, 224, 230)
 barBg.BorderSizePixel = 0
 barBg.ZIndex = 203
 barBg.Parent = loadingFrame
-round(barBg, 3)
+round(barBg, 4)
 
 local barFill = Instance.new("Frame")
 barFill.Size = UDim2.new(0, 0, 1, 0)
-barFill.BackgroundColor3 = THEME.White
+barFill.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
 barFill.BorderSizePixel = 0
 barFill.ZIndex = 204
 barFill.Parent = barBg
-round(barFill, 3)
+round(barFill, 4)
 
 local function makeSingleTouchDraggable(frame, handles, onClick, savePosCallback, lockGetter)
 	local activeInput = nil
@@ -1960,7 +1966,7 @@ local function applyEffectsMode(disabled)
 			end
 		end
 	else
-		if loadingImg then loadingImg.ImageTransparency = 0.25 end
+		if loadingImg then loadingImg.ImageTransparency = 0 end
 		if windowBgImg then windowBgImg.ImageTransparency = 0.2 end
 		for _, p in ipairs(targetParticles) do
 			pcall(function() p.Enabled = true end)
@@ -2080,26 +2086,38 @@ if getgenv then
 	getgenv().__doxxHuberCleanup = cleanup
 end
 
+local finishedLoading = false
+local function finishLoadingScreen()
+	if finishedLoading then return end
+	finishedLoading = true
+	pcall(function()
+		if loadingFrame and loadingFrame.Parent then
+			loadingFrame:Destroy()
+		end
+	end)
+	setWindowOpen(true)
+end
+
 if Config.disableEffects then
 	barFill.Size = UDim2.new(1, 0, 1, 0)
-	loadingFrame:Destroy()
-	setWindowOpen(true)
+	finishLoadingScreen()
 else
-	local fillTween = tween(barFill, TweenInfo.new(1.1, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), { Size = UDim2.new(1, 0, 1, 0) })
+	local fillTween = tween(barFill, TweenInfo.new(1.0, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), { Size = UDim2.new(1, 0, 1, 0) })
+	task.delay(1.85, finishLoadingScreen)
 	fillTween.Completed:Connect(function()
-		local fade = tween(loadingFrame, TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 1 })
-		for _, d in ipairs(loadingFrame:GetDescendants()) do
-			if d:IsA("TextLabel") then
-				tween(d, TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { TextTransparency = 1 })
-			elseif d:IsA("ImageLabel") then
-				tween(d, TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { ImageTransparency = 1 })
-			elseif d:IsA("Frame") then
-				tween(d, TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 1 })
+		task.delay(0.25, function()
+			if finishedLoading or not loadingFrame.Parent then return end
+			local fade = tween(loadingFrame, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 1 })
+			for _, d in ipairs(loadingFrame:GetDescendants()) do
+				if d:IsA("TextLabel") then
+					tween(d, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { TextTransparency = 1 })
+				elseif d:IsA("ImageLabel") then
+					tween(d, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { ImageTransparency = 1 })
+				elseif d:IsA("Frame") then
+					tween(d, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 1 })
+				end
 			end
-		end
-		fade.Completed:Connect(function()
-			if loadingFrame.Parent then loadingFrame:Destroy() end
-			setWindowOpen(true)
+			fade.Completed:Connect(finishLoadingScreen)
 		end)
 	end)
 end
