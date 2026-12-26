@@ -22,13 +22,10 @@ local THEME = {
 	Bg = Color3.fromRGB(12, 12, 14),
 	Panel = Color3.fromRGB(20, 20, 24),
 	PanelAlt = Color3.fromRGB(30, 30, 36),
-	Hover = Color3.fromRGB(44, 44, 52),
 	White = Color3.fromRGB(245, 245, 248),
 	Silver = Color3.fromRGB(185, 185, 194),
 	Muted = Color3.fromRGB(125, 125, 136),
 	Border = Color3.fromRGB(78, 78, 90),
-	Accent = Color3.fromRGB(220, 220, 228),
-	Danger = Color3.fromRGB(150, 42, 52),
 	LoopOn = Color3.fromRGB(52, 52, 62),
 }
 
@@ -49,10 +46,15 @@ local function getGuiParent()
 	end
 	local okCore, coreGui = pcall(function() return CoreGui end)
 	if okCore and coreGui then
-		local probe = Instance.new("ScreenGui")
-		local okParent = pcall(function() probe.Parent = coreGui end)
-		probe:Destroy()
-		if okParent then return coreGui end
+		local okProbe, probe = pcall(function()
+			local g = Instance.new("ScreenGui")
+			g.Parent = coreGui
+			return g
+		end)
+		if okProbe and probe then
+			probe:Destroy()
+			return coreGui
+		end
 	end
 	return LocalPlayer:WaitForChild("PlayerGui")
 end
@@ -66,6 +68,7 @@ for _, gui in ipairs(GuiParent:GetChildren()) do
 end
 
 local connections = {}
+local cleanupHooks = {}
 local function track(conn)
 	table.insert(connections, conn)
 	return conn
@@ -102,51 +105,80 @@ local function ensureFolder()
 	end
 end
 
-local function loadAssetImage(key, fileName, fallbackId)
-	ensureFolder()
-	local fullPath = FOLDER_NAME .. "/" .. fileName
-	if writefile and isfile and getcustomasset then
-		local exists = false
-		pcall(function() exists = isfile(fullPath) end)
-		if not exists then
-			local body = nil
-			local okReq = pcall(function()
-				if game.HttpGet then
-					body = game:HttpGet(MEDIA_URLS[key])
-				end
-			end)
-			if not okReq or not body or #body == 0 then
-				pcall(function()
-					local req = (syn and syn.request) or (http and http.request) or request
-					if req then
-						local resp = req({ Url = MEDIA_URLS[key], Method = "GET" })
-						if resp and resp.Body and #resp.Body > 0 then
-							body = resp.Body
-						end
-					end
-				end)
-			end
-			if body and #body > 0 then
-				pcall(function() writefile(fullPath, body) end)
-			end
+local function fetchUrlBody(url)
+	local body = nil
+	pcall(function()
+		if game.HttpGet then
+			body = game:HttpGet(url, true)
 		end
-		local okAsset, asset = pcall(function()
-			if isfile(fullPath) then
-				return getcustomasset(fullPath)
+	end)
+	if type(body) == "string" and #body > 64 then
+		return body
+	end
+	local req = (syn and syn.request) or (http and http.request) or http_request or request
+	if type(req) == "function" then
+		pcall(function()
+			local resp = req({ Url = url, Method = "GET" })
+			if type(resp) == "table" and type(resp.Body) == "string" and #resp.Body > 64 then
+				body = resp.Body
 			end
 		end)
-		if okAsset and asset then
-			return asset
+	end
+	return body
+end
+
+local function isValidImage(body)
+	if type(body) ~= "string" or #body < 64 then
+		return false
+	end
+	local head4 = string.sub(body, 1, 4)
+	if head4 == "\137PNG" or head4 == "RIFF" or head4 == "GIF8" then
+		return true
+	end
+	return string.sub(body, 1, 3) == "\255\216\255"
+end
+
+local function loadAssetImage(key, fileName, fallbackId)
+	ensureFolder()
+	local url = MEDIA_URLS[key]
+	local fullPath = FOLDER_NAME .. "/" .. fileName
+	if writefile and isfile and readfile and getcustomasset then
+		local cachedOk = false
+		pcall(function()
+			if isfile(fullPath) then
+				cachedOk = isValidImage(readfile(fullPath))
+			end
+		end)
+		if not cachedOk and url then
+			local body = fetchUrlBody(url)
+			if isValidImage(body) then
+				local written = pcall(function() writefile(fullPath, body) end)
+				cachedOk = written
+			end
+		end
+		if cachedOk then
+			local okAsset, asset = pcall(function()
+				return getcustomasset(fullPath)
+			end)
+			if okAsset and type(asset) == "string" and #asset > 0 then
+				return asset
+			end
 		end
 	end
 	return fallbackId or ""
 end
 
+local function yieldEvery(count)
+	if count % 400 == 0 then
+		task.wait()
+	end
+end
+
 local ASSETS = {
-	loading = loadAssetImage("loading", "loading.png", ""),
-	header = loadAssetImage("header", "header.png", ""),
-	bg = loadAssetImage("bg", "bg_float.png", ""),
-	toggle = loadAssetImage("toggle", "toggle_btn.jpg", ""),
+	loading = "",
+	header = "",
+	bg = "",
+	toggle = "",
 }
 
 local Config = {
@@ -159,6 +191,16 @@ local Config = {
 	emoteKeybinds = {},
 	emoteLoops = {},
 	emoteFloatLocks = {},
+	hiddenEmotes = {},
+	wsingSide = "Trás",
+	wsingMotion = "Com movimento",
+	mimicSide = "Atrás",
+	mimicDistance = 4,
+	aimSystem = false,
+	scanSystem = false,
+	shiftButton = false,
+	shiftLock = false,
+	shiftBtnPos = { 0.85, 0, 0, 240 },
 	followDistance = 2.50,
 	followTolerance = 0.08,
 	oscSpeed = 1.5,
@@ -226,9 +268,10 @@ end
 
 local function round(parent, radius)
 	local c = Instance.new("UICorner")
-	c.CornerRadius = radius or UDim.new(0, 8)
-	if typeof(radius) == "number" then
-		c.CornerRadius = UDim.new(0, radius)
+	if typeof(radius) == "UDim" then
+		c.CornerRadius = radius
+	else
+		c.CornerRadius = UDim.new(0, radius or 8)
 	end
 	c.Parent = parent
 	return c
@@ -244,22 +287,29 @@ local function stroke(parent, color, thickness, transparency)
 	return s
 end
 
-local function applyStretchedBg(parent, imageAsset, transparency, cornerRadius)
-	if not imageAsset or imageAsset == "" then return nil end
+local function applyStretchedBg(parent, transparency, cornerRadius)
+	local clip = Instance.new("CanvasGroup")
+	clip.Name = "StretchedBgClip"
+	clip.Size = UDim2.new(1, 0, 1, 0)
+	clip.BackgroundTransparency = 1
+	clip.BorderSizePixel = 0
+	clip.ZIndex = math.max(1, parent.ZIndex - 1)
+	clip.Parent = parent
+	if cornerRadius then
+		round(clip, cornerRadius)
+	end
+
 	local img = Instance.new("ImageLabel")
 	img.Name = "StretchedBg"
 	img.AnchorPoint = Vector2.new(0.5, 0.5)
 	img.Position = UDim2.new(0.5, 0, 0.5, 0)
 	img.Size = UDim2.new(1.65, 0, 1.08, 0)
 	img.BackgroundTransparency = 1
-	img.Image = imageAsset
+	img.Image = ""
 	img.ScaleType = Enum.ScaleType.Stretch
 	img.ImageTransparency = transparency or 0.2
-	img.ZIndex = math.max(1, parent.ZIndex - 1)
-	img.Parent = parent
-	if cornerRadius then
-		round(img, cornerRadius)
-	end
+	img.ZIndex = 1
+	img.Parent = clip
 	return img
 end
 
@@ -366,6 +416,9 @@ local function notify(text, duration)
 	end)
 end
 
+local windowOpen = false
+local setWindowOpen
+
 local loadingFrame = Instance.new("Frame")
 loadingFrame.Name = "LoadingScreen"
 loadingFrame.Size = UDim2.new(1, 0, 1, 0)
@@ -376,7 +429,7 @@ loadingFrame.Parent = screenGui
 
 local loadingCard = Instance.new("Frame")
 loadingCard.AnchorPoint = Vector2.new(0.5, 0.5)
-loadingCard.Position = UDim2.new(0.5, 0, 0.45, 0)
+loadingCard.Position = UDim2.new(0.5, 0, 0.44, 0)
 loadingCard.Size = UDim2.new(0, 176, 0, 176)
 loadingCard.BackgroundColor3 = Color3.fromRGB(246, 246, 248)
 loadingCard.BorderSizePixel = 0
@@ -391,7 +444,7 @@ loadingImg.AnchorPoint = Vector2.new(0.5, 0.5)
 loadingImg.Position = UDim2.new(0.5, 0, 0.5, 0)
 loadingImg.Size = UDim2.new(1, 0, 1, 0)
 loadingImg.BackgroundTransparency = 1
-loadingImg.Image = ASSETS.loading
+loadingImg.Image = ""
 loadingImg.ScaleType = Enum.ScaleType.Crop
 loadingImg.ImageTransparency = 0
 loadingImg.ZIndex = 202
@@ -399,7 +452,7 @@ loadingImg.Parent = loadingCard
 
 local loadingTitle = Instance.new("TextLabel")
 loadingTitle.AnchorPoint = Vector2.new(0.5, 0.5)
-loadingTitle.Position = UDim2.new(0.5, 0, 0.65, 0)
+loadingTitle.Position = UDim2.new(0.5, 0, 0.64, 0)
 loadingTitle.Size = UDim2.new(0, 340, 0, 36)
 loadingTitle.BackgroundTransparency = 1
 loadingTitle.Font = Enum.Font.GothamBlack
@@ -409,9 +462,21 @@ loadingTitle.TextColor3 = Color3.fromRGB(16, 16, 20)
 loadingTitle.ZIndex = 203
 loadingTitle.Parent = loadingFrame
 
+local loadingStatus = Instance.new("TextLabel")
+loadingStatus.AnchorPoint = Vector2.new(0.5, 0.5)
+loadingStatus.Position = UDim2.new(0.5, 0, 0.70, 0)
+loadingStatus.Size = UDim2.new(0, 320, 0, 20)
+loadingStatus.BackgroundTransparency = 1
+loadingStatus.Font = Enum.Font.GothamMedium
+loadingStatus.Text = "Carregando assets..."
+loadingStatus.TextSize = 12
+loadingStatus.TextColor3 = Color3.fromRGB(90, 90, 102)
+loadingStatus.ZIndex = 203
+loadingStatus.Parent = loadingFrame
+
 local barBg = Instance.new("Frame")
 barBg.AnchorPoint = Vector2.new(0.5, 0.5)
-barBg.Position = UDim2.new(0.5, 0, 0.72, 0)
+barBg.Position = UDim2.new(0.5, 0, 0.76, 0)
 barBg.Size = UDim2.new(0, 220, 0, 6)
 barBg.BackgroundColor3 = Color3.fromRGB(224, 224, 230)
 barBg.BorderSizePixel = 0
@@ -426,6 +491,39 @@ barFill.BorderSizePixel = 0
 barFill.ZIndex = 204
 barFill.Parent = barBg
 round(barFill, 4)
+
+local skipLoadingBtn = Instance.new("TextButton")
+skipLoadingBtn.AnchorPoint = Vector2.new(0.5, 0.5)
+skipLoadingBtn.Position = UDim2.new(0.5, 0, 0.85, 0)
+skipLoadingBtn.Size = UDim2.new(0, 128, 0, 34)
+skipLoadingBtn.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+skipLoadingBtn.Text = "Pular"
+skipLoadingBtn.Font = Enum.Font.GothamBold
+skipLoadingBtn.TextSize = 13
+skipLoadingBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+skipLoadingBtn.ZIndex = 205
+skipLoadingBtn.Parent = loadingFrame
+round(skipLoadingBtn, 8)
+skipLoadingBtn.Visible = false
+
+local LOADING_MIN_TIME = 2
+local loadingStartedAt = os.clock()
+local finishedLoading = false
+local function finishLoadingScreen()
+	if finishedLoading then return end
+	finishedLoading = true
+	pcall(function()
+		if loadingFrame and loadingFrame.Parent then
+			loadingFrame:Destroy()
+		end
+	end)
+	if setWindowOpen then
+		pcall(setWindowOpen, true)
+	end
+end
+
+track(skipLoadingBtn.MouseButton1Click:Connect(finishLoadingScreen))
+task.delay(4.5, finishLoadingScreen)
 
 local function makeSingleTouchDraggable(frame, handles, onClick, savePosCallback, lockGetter)
 	local activeInput = nil
@@ -509,7 +607,7 @@ mainWindow.Parent = screenGui
 round(mainWindow, 14)
 stroke(mainWindow, THEME.Border, 1.5, 0.2)
 
-local windowBgImg = applyStretchedBg(mainWindow, ASSETS.bg, 0.2, 14)
+local windowBgImg = applyStretchedBg(mainWindow, 0.2, 14)
 local windowBgTint = Instance.new("Frame")
 windowBgTint.Size = UDim2.new(1, 0, 1, 0)
 windowBgTint.BackgroundColor3 = Color3.fromRGB(10, 10, 12)
@@ -547,7 +645,7 @@ logoIcon.Size = UDim2.new(0, 36, 0, 36)
 logoIcon.Position = UDim2.new(0, 10, 0, 9)
 logoIcon.BackgroundColor3 = THEME.PanelAlt
 logoIcon.BorderSizePixel = 0
-logoIcon.Image = ASSETS.header
+logoIcon.Image = ""
 logoIcon.ScaleType = Enum.ScaleType.Crop
 logoIcon.ZIndex = 19
 logoIcon.Parent = topBar
@@ -593,13 +691,25 @@ round(statsBadge, 7)
 stroke(statsBadge, THEME.Border, 1, 0.3)
 
 local floatToggleBtn = nil
-local function syncToggleButtonForDevice()
-	if desktopMode then
-		if floatToggleBtn then
-			floatToggleBtn.Visible = false
-		end
-		return
+
+local function clampToggleButton()
+	local cam = Workspace.CurrentCamera
+	if not (cam and floatToggleBtn) then return end
+	local vp = cam.ViewportSize
+	local pos = floatToggleBtn.Position
+	local w = floatToggleBtn.Size.X.Offset
+	local h = floatToggleBtn.Size.Y.Offset
+	local x = pos.X.Scale * vp.X + pos.X.Offset
+	local y = pos.Y.Scale * vp.Y + pos.Y.Offset
+	local cx = math.clamp(x, 0, math.max(0, vp.X - w))
+	local cy = math.clamp(y, 0, math.max(0, vp.Y - h))
+	if cx ~= x or cy ~= y then
+		floatToggleBtn.Position = UDim2.new(0, cx, 0, cy)
+		Config.toggleBtnPos = { 0, cx, 0, cy }
 	end
+end
+
+local function syncToggleButtonForDevice()
 	local btnSize = tabletMode and 72 or 64
 	if not floatToggleBtn then
 		floatToggleBtn = Instance.new("ImageButton")
@@ -615,15 +725,29 @@ local function syncToggleButtonForDevice()
 		stroke(floatToggleBtn, THEME.White, 2, 0.15)
 		pressScale(floatToggleBtn, 0.9)
 
+		local glyph = Instance.new("TextLabel")
+		glyph.Name = "Glyph"
+		glyph.Size = UDim2.new(1, 0, 1, 0)
+		glyph.BackgroundTransparency = 1
+		glyph.Font = Enum.Font.GothamBlack
+		glyph.Text = "≡"
+		glyph.TextSize = 30
+		glyph.TextColor3 = THEME.White
+		glyph.Visible = ASSETS.toggle == ""
+		glyph.ZIndex = 31
+		glyph.Parent = floatToggleBtn
+
 		makeSingleTouchDraggable(floatToggleBtn, { floatToggleBtn }, function()
 			setWindowOpen(not windowOpen)
 		end, function(pos)
 			Config.toggleBtnPos = { pos.X.Scale, pos.X.Offset, pos.Y.Scale, pos.Y.Offset }
+			clampToggleButton()
 			if Config.autoConfig then saveConfig() end
 		end)
 	end
 	floatToggleBtn.Size = UDim2.new(0, btnSize, 0, btnSize)
 	floatToggleBtn.Position = UDim2.new(Config.toggleBtnPos[1], Config.toggleBtnPos[2], Config.toggleBtnPos[3], Config.toggleBtnPos[4])
+	clampToggleButton()
 	floatToggleBtn.Visible = true
 end
 
@@ -654,8 +778,16 @@ local function updateResponsiveLayout()
 	local h = math.clamp(vp.Y - 48, 250, tabletMode and 440 or 390)
 	mainWindow.Size = UDim2.new(0, w, 0, h)
 	if not mainWindow.Visible then
-		mainWindow.Position = UDim2.new(0.5, -w / 2, 0.5, -h / 2)
+		local saved = Config.mainPos
+		if saved[1] == 0.5 and saved[2] == -260 and saved[3] == 0.5 and saved[4] == -185 then
+			mainWindow.Position = UDim2.new(0.5, -w / 2, 0.5, -h / 2)
+		else
+			local x = math.clamp(saved[1] * vp.X + saved[2], 0, math.max(0, vp.X - w))
+			local y = math.clamp(saved[3] * vp.Y + saved[4], 0, math.max(0, vp.Y - h))
+			mainWindow.Position = UDim2.new(0, x, 0, y)
+		end
 	end
+	clampToggleButton()
 end
 
 syncToggleButtonForDevice()
@@ -689,7 +821,10 @@ track(RunService.RenderStepped:Connect(function(dt)
 	end
 end))
 
-local sidebar = Instance.new("Frame")
+local sidebar = Instance.new("ScrollingFrame")
+sidebar.ScrollBarThickness = 2
+sidebar.CanvasSize = UDim2.new(0, 0, 0, 0)
+sidebar.AutomaticCanvasSize = Enum.AutomaticSize.Y
 sidebar.Size = UDim2.new(0, 124, 1, -64)
 sidebar.Position = UDim2.new(0, 8, 0, 60)
 sidebar.BackgroundColor3 = THEME.Panel
@@ -716,8 +851,7 @@ contentArea.BackgroundTransparency = 1
 contentArea.ZIndex = 17
 contentArea.Parent = mainWindow
 
-local windowOpen = false
-function setWindowOpen(state)
+setWindowOpen = function(state)
 	windowOpen = state
 	updateResponsiveLayout()
 	if windowOpen then
@@ -959,10 +1093,77 @@ local function makeInputRow(parent, labelText, placeholder, initialText, order, 
 	return tb
 end
 
+local function makeDropdown(parent, labelText, options, current, order, onSelect)
+	local holder = Instance.new("Frame")
+	holder.Size = UDim2.new(1, 0, 0, 38)
+	holder.BackgroundColor3 = THEME.PanelAlt
+	holder.BackgroundTransparency = 0.25
+	holder.BorderSizePixel = 0
+	holder.ClipsDescendants = true
+	holder.LayoutOrder = order
+	holder.ZIndex = 19
+	holder.Parent = parent
+	round(holder, 8)
+	stroke(holder, THEME.Border, 1, 0.4)
+
+	local head = Instance.new("TextButton")
+	head.Size = UDim2.new(1, 0, 0, 38)
+	head.BackgroundTransparency = 1
+	head.Font = Enum.Font.GothamSemibold
+	head.TextSize = 12
+	head.TextColor3 = THEME.White
+	head.TextXAlignment = Enum.TextXAlignment.Left
+	head.Text = "   " .. labelText .. ": " .. current
+	head.ZIndex = 20
+	head.Parent = holder
+
+	local arrow = Instance.new("Frame")
+	arrow.AnchorPoint = Vector2.new(0.5, 0.5)
+	arrow.Position = UDim2.new(1, -20, 0, 19)
+	arrow.Size = UDim2.new(0, 16, 0, 16)
+	arrow.BackgroundTransparency = 1
+	arrow.ZIndex = 21
+	arrow.Parent = holder
+	for index, angle in ipairs({ 45, -45 }) do
+		local line = Instance.new("Frame")
+		line.AnchorPoint = Vector2.new(0.5, 0.5)
+		line.Position = UDim2.new(0.5, index == 1 and -3 or 3, 0.5, 0)
+		line.Size = UDim2.new(0, 10, 0, 2)
+		line.Rotation = angle
+		line.BackgroundColor3 = THEME.White
+		line.BorderSizePixel = 0
+		line.ZIndex = 21
+		line.Parent = arrow
+		round(line, 1)
+	end
+
+	local open = false
+	local function setOpen(value)
+		open = value
+		local info = TweenInfo.new(Config.disableEffects and 0 or 0.25, Enum.EasingStyle.Quint)
+		tween(holder, info, { Size = UDim2.new(1, 0, 0, open and 42 + #options * 34 or 38) })
+		tween(arrow, info, { Rotation = open and 180 or 0 })
+	end
+	head.MouseButton1Click:Connect(function() setOpen(not open) end)
+
+	for index, option in ipairs(options) do
+		local item = makeButton(holder, option, index, function()
+			head.Text = "   " .. labelText .. ": " .. option
+			setOpen(false)
+			onSelect(option)
+		end)
+		item.Size = UDim2.new(1, -12, 0, 30)
+		item.Position = UDim2.new(0, 6, 0, 40 + (index - 1) * 34)
+		item.ZIndex = 20
+	end
+end
+
 local pageMain = createTab("Main")
 local pageDance = createTab("Dança")
-local pageFollow = createTab("Follow")
+local pageFollow = createTab("Wsing")
 local pageCombat = createTab("Aim / Scan")
+local pageServers = createTab("Servers")
+local pageBoombox = createTab("Boombox")
 local pageConfig = createTab("Config")
 
 local function sendChatCommand(command)
@@ -1020,49 +1221,18 @@ local emoteRowUpdaters = {}
 local function monitorEmoteLoop(emoteName, command, token)
 	task.spawn(function()
 		while Config.emoteLoops[emoteName] and emoteLoopTokens[emoteName] == token do
-			local char = LocalPlayer.Character
-			local hum = char and char:FindFirstChildOfClass("Humanoid")
-			local animator = hum and hum:FindFirstChildOfClass("Animator")
-			local activeTracks = {}
-			if animator then
-				for _, tr in ipairs(animator:GetPlayingAnimationTracks()) do
-					table.insert(activeTracks, tr)
-				end
-			end
-			if #activeTracks > 0 then
-				local finished = false
-				local conns = {}
-				for _, tr in ipairs(activeTracks) do
-					table.insert(conns, tr.Stopped:Connect(function()
-						finished = true
-					end))
-				end
-				local waited = 0
-				while not finished and waited < 6 and Config.emoteLoops[emoteName] and emoteLoopTokens[emoteName] == token do
-					task.wait(0.15)
-					waited += 0.15
-				end
-				for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
-			else
-				task.wait(1.8)
-			end
-			if Config.emoteLoops[emoteName] and emoteLoopTokens[emoteName] == token then
-				executeEmote(command)
-				task.wait(0.45)
-			end
+			executeEmote(command)
+			task.wait(1.5)
 		end
 	end)
 end
 
 local function setEmoteLoop(emoteName, command, enabled)
 	Config.emoteLoops[emoteName] = enabled
+	local token = (emoteLoopTokens[emoteName] or 0) + 1
+	emoteLoopTokens[emoteName] = token
 	if enabled then
-		local token = (emoteLoopTokens[emoteName] or 0) + 1
-		emoteLoopTokens[emoteName] = token
-		executeEmote(command)
 		monitorEmoteLoop(emoteName, command, token)
-	else
-		emoteLoopTokens[emoteName] = (emoteLoopTokens[emoteName] or 0) + 1
 	end
 	if emoteRowUpdaters[emoteName] then
 		emoteRowUpdaters[emoteName]()
@@ -1276,8 +1446,11 @@ for _, sec in ipairs(emoteSections) do
 
 		floatToggleBtnRow.MouseButton1Click:Connect(function()
 			if activeFloatEmotes[emote.name] then
+				Config.hiddenEmotes[emote.name] = true
 				hideFloatingEmote(emote.name)
+				if Config.autoConfig then saveConfig() end
 			else
+				Config.hiddenEmotes[emote.name] = false
 				createFloatingEmoteButton(emote, Config.floatingEmotes[emote.name])
 			end
 		end)
@@ -1461,15 +1634,18 @@ startFollow = function()
 		end
 		flatLook = flatLook.Unit
 
-		local basePosition = targetRoot.Position - flatLook * Config.followDistance
+		local inFront = Config.wsingSide == "Frente"
+		local axis = inFront and flatLook or -flatLook
+		local basePosition = targetRoot.Position + axis * Config.followDistance
 		local baseOffset = Vector3.new(basePosition.X - root.Position.X, 0, basePosition.Z - root.Position.Z)
 		local targetOffset = Vector3.new(targetRoot.Position.X - root.Position.X, 0, targetRoot.Position.Z - root.Position.Z)
 		local targetDistance = targetOffset.Magnitude
+		local gap = inFront and baseOffset.Magnitude or targetDistance - Config.followDistance
 
 		humanoid.AutoRotate = true
 
 		if not oscillating then
-			if targetDistance > Config.followDistance + 0.45 then
+			if gap > 0.45 then
 				humanoid:Move(baseOffset.Magnitude > 0.05 and baseOffset.Unit or Vector3.zero, false)
 				return
 			end
@@ -1477,7 +1653,7 @@ startFollow = function()
 			oscClock = 0
 		end
 
-		if targetDistance > Config.followDistance + 2.0 then
+		if gap > 2 then
 			oscillating = false
 			humanoid:Move(baseOffset.Magnitude > 0.05 and baseOffset.Unit or Vector3.zero, false)
 			return
@@ -1494,7 +1670,8 @@ startFollow = function()
 		end
 
 		oscClock += dt * Config.oscSpeed * math.pi * 2
-		local oscPos = basePosition - flatLook * (math.sin(oscClock) * 0.45)
+		local wave = Config.wsingMotion == "Parado" and 0 or math.sin(oscClock) * 0.45
+		local oscPos = basePosition + axis * wave
 		local moveOffset = Vector3.new(oscPos.X - root.Position.X, 0, oscPos.Z - root.Position.Z)
 		if moveOffset.Magnitude <= Config.followTolerance then
 			humanoid:Move(Vector3.zero, false)
@@ -1539,7 +1716,15 @@ end, function(pos)
 	if Config.autoConfig then saveConfig() end
 end)
 
-makeSection(pageFollow, "Configurações Follow", 1)
+makeSection(pageFollow, "Configurações Wsing", 1)
+makeDropdown(pageFollow, "Posição", { "Trás", "Frente" }, Config.wsingSide, 1, function(option)
+	Config.wsingSide = option
+	if Config.autoConfig then saveConfig() end
+end)
+makeDropdown(pageFollow, "Modo", { "Parado", "Com movimento" }, Config.wsingMotion, 1, function(option)
+	Config.wsingMotion = option
+	if Config.autoConfig then saveConfig() end
+end)
 makeInputRow(pageFollow, "Distância", "Sem limite", Config.followDistance, 2, function(txt, tb)
 	local n = tonumber(txt)
 	if not n then tb.Text = tostring(Config.followDistance) return end
@@ -1692,7 +1877,9 @@ end, function(pos)
 end)
 
 makeSection(pageCombat, "Aimbot", 1)
-makeToggle(pageCombat, "Sistema Aimbot + FOV", false, 2, function(v)
+local aimToggle = makeToggle(pageCombat, "Sistema Aimbot + FOV", Config.aimSystem, 2, function(v)
+	Config.aimSystem = v
+	if Config.autoConfig then saveConfig() end
 	AimbotSystemActive = v
 	fovCircle.Visible = v
 	floatAimBtn.Visible = v
@@ -1716,7 +1903,9 @@ makeInputRow(pageCombat, "Raio FOV", "Ex: 120", Config.fovRadius, 3, function(tx
 end)
 
 makeSection(pageCombat, "Scan", 4)
-makeToggle(pageCombat, "Sistema Scan", false, 5, function(v)
+local scanToggle = makeToggle(pageCombat, "Sistema Scan", Config.scanSystem, 5, function(v)
+	Config.scanSystem = v
+	if Config.autoConfig then saveConfig() end
 	ScanSystemActive = v
 	floatScanBtn.Visible = v
 	if not v then
@@ -1843,6 +2032,7 @@ end))
 
 local function isVoiceChatSound(inst)
 	if not inst or not inst:IsA("Sound") then return false end
+	if inst.Name == "BoomboxGlobalSound" then return true end
 	local name = string.lower(inst.Name)
 	if string.find(name, "voice", 1, true) or string.find(name, "audioapi", 1, true) or string.find(name, "vc", 1, true) then
 		return true
@@ -1859,7 +2049,10 @@ local function isVoiceChatSound(inst)
 end
 
 local function cleanSoundOnce()
+	local count = 0
 	for _, obj in ipairs(Workspace:GetDescendants()) do
+		count += 1
+		yieldEvery(count)
 		if obj:IsA("Sound") and not isVoiceChatSound(obj) then
 			pcall(function()
 				obj.Playing = false
@@ -1931,7 +2124,10 @@ local function applyFpsBoost(enabled)
 				end
 			end
 		end)
+		local count = 0
 		for _, obj in ipairs(Workspace:GetDescendants()) do
+			count += 1
+			yieldEvery(count)
 			stripVisualEffect(obj)
 		end
 		fpsWatchConn = Workspace.DescendantAdded:Connect(function(obj)
@@ -1960,7 +2156,10 @@ local function applyEffectsMode(disabled)
 		for _, p in ipairs(targetParticles) do
 			pcall(function() p.Enabled = false end)
 		end
+		local count = 0
 		for _, obj in ipairs(Workspace:GetDescendants()) do
+			count += 1
+			yieldEvery(count)
 			if obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") or obj:IsA("Sparkles") or obj:IsA("Fire") or obj:IsA("Smoke") then
 				pcall(function() obj.Enabled = false end)
 			end
@@ -2035,40 +2234,818 @@ track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	end
 end))
 
-if Config.cleanSoundAuto then
-	setCleanSoundAuto(true)
-end
-if Config.fpsBoost then
-	applyFpsBoost(true)
-end
-if Config.disableEffects then
-	applyEffectsMode(true)
-end
+AimbotSystemActive = Config.aimSystem
+fovCircle.Visible = Config.aimSystem
+floatAimBtn.Visible = Config.aimSystem
+ScanSystemActive = Config.scanSystem
+floatScanBtn.Visible = Config.scanSystem
 followEspToggle.set(Config.followEsp)
+aimToggle.set(Config.aimSystem)
+scanToggle.set(Config.scanSystem)
 speedToggle.set(Config.speedActive)
 infJumpToggle.set(Config.infiniteJump)
 fpsBoostToggle.set(Config.fpsBoost)
 
 for emoteName, isLooping in pairs(Config.emoteLoops) do
 	if isLooping and emoteKeyMap[emoteName] then
-		setEmoteLoop(emoteName, emoteKeyMap[emoteName], true)
+		pcall(setEmoteLoop, emoteName, emoteKeyMap[emoteName], true)
 	end
 end
 
 for emoteName, pos in pairs(Config.floatingEmotes) do
 	local cmd = emoteKeyMap[emoteName]
-	if cmd then
+	if cmd and not Config.hiddenEmotes[emoteName] and type(pos) == "table" and #pos >= 4 then
 		local emoji = "🕺"
 		for _, sec in ipairs(emoteSections) do
 			for _, em in ipairs(sec.emotes) do
 				if em.name == emoteName then emoji = em.emoji end
 			end
 		end
-		createFloatingEmoteButton({ name = emoteName, command = cmd, emoji = emoji }, pos)
+		pcall(createFloatingEmoteButton, { name = emoteName, command = cmd, emoji = emoji }, pos)
 	end
 end
 
+task.spawn(function()
+	if Config.cleanSoundAuto then pcall(setCleanSoundAuto, true) end
+	if Config.fpsBoost then pcall(applyFpsBoost, true) end
+	if Config.disableEffects then pcall(applyEffectsMode, true) end
+end)
+
+;(function()
+	local active = false
+	local copies = {}
+	local sent = {}
+	local mimicToggle
+
+	local function release()
+		for _, copy in pairs(copies) do
+			copy:Stop(0.1)
+			copy:Destroy()
+		end
+		table.clear(copies)
+		table.clear(sent)
+		local char = LocalPlayer.Character
+		if not char then return end
+		local animate = char:FindFirstChild("Animate")
+		if animate then animate.Disabled = false end
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if hum then hum:Move(Vector3.zero, false) end
+	end
+
+	local function addCommands(map, char)
+		local animate = char:FindFirstChild("Animate")
+		if not animate then return end
+		for folderName, command in pairs({ dance = "/e dance", dance1 = "/e dance", dance2 = "/e dance2", dance3 = "/e dance3", wave = "/e wave", point = "/e point", cheer = "/e cheer", laugh = "/e laugh" }) do
+			local folder = animate:FindFirstChild(folderName)
+			if folder then
+				for _, anim in ipairs(folder:GetChildren()) do
+					if anim:IsA("Animation") then map[anim.AnimationId] = command end
+				end
+			end
+		end
+	end
+
+	local function copyTracks(char, hum, targetHum)
+		local source = targetHum:FindFirstChildOfClass("Animator")
+		local mine = hum:FindFirstChildOfClass("Animator")
+		if not source or not mine then return end
+		if hum.RigType == Enum.HumanoidRigType.R15 then
+			local animate = char:FindFirstChild("Animate")
+			if animate and not animate.Disabled then
+				animate.Disabled = true
+				for _, tr in ipairs(mine:GetPlayingAnimationTracks()) do tr:Stop(0.1) end
+			end
+			local seen = {}
+			for _, tr in ipairs(source:GetPlayingAnimationTracks()) do
+				local id = tr.Animation and tr.Animation.AnimationId
+				if id and id ~= "" then
+					seen[id] = true
+					local copy = copies[id]
+					if not copy then
+						local anim = Instance.new("Animation")
+						anim.AnimationId = id
+						local ok, loaded = pcall(function() return mine:LoadAnimation(anim) end)
+						if ok then
+							copy = loaded
+							copies[id] = copy
+						end
+					end
+					if copy then
+						copy.Priority = tr.Priority
+						copy.Looped = tr.Looped
+						if not copy.IsPlaying then copy:Play(0.1) end
+						copy:AdjustSpeed(tr.Speed)
+						copy:AdjustWeight(math.max(tr.WeightCurrent, 0.01), 0.1)
+						if math.abs(copy.TimePosition - tr.TimePosition) > 0.12 then copy.TimePosition = tr.TimePosition end
+					end
+				end
+			end
+			for id, copy in pairs(copies) do
+				if not seen[id] and copy.IsPlaying then copy:Stop(0.1) end
+			end
+		else
+			local map = {}
+			addCommands(map, char)
+			addCommands(map, FollowState.TargetCharacter)
+			local now = {}
+			for _, tr in ipairs(source:GetPlayingAnimationTracks()) do
+				local command = tr.Animation and map[tr.Animation.AnimationId]
+				if command then
+					now[command] = true
+					if not sent[command] then sendChatCommand(command) end
+				end
+			end
+			sent = now
+		end
+	end
+
+	track(RunService.Heartbeat:Connect(function()
+		if not active then return end
+		if not targetValid() then
+			if next(copies) then release() end
+			return
+		end
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if not hum or not root or hum.Health <= 0 then return end
+		local targetRoot, targetHum = FollowState.TargetRoot, FollowState.TargetHumanoid
+		local d = Config.mimicDistance
+		local offsets = { ["Atrás"] = Vector3.new(0, 0, d), Frente = Vector3.new(0, 0, -d), Direita = Vector3.new(d, 0, 0), Esquerda = Vector3.new(-d, 0, 0) }
+		local offset = offsets[Config.mimicSide]
+		hum:Move(targetHum.MoveDirection, false)
+		if offset then
+			root.CFrame = targetRoot.CFrame * CFrame.new(offset)
+			root.AssemblyLinearVelocity = targetRoot.AssemblyLinearVelocity
+		end
+		if targetHum:GetState() == Enum.HumanoidStateType.Jumping or targetHum.Jump then hum.Jump = true end
+		copyTracks(char, hum, targetHum)
+	end))
+
+	track(LocalPlayer.CharacterAdded:Connect(function()
+		table.clear(copies)
+		table.clear(sent)
+	end))
+
+	makeSection(pageFollow, "Mímico", 7)
+	mimicToggle = makeToggle(pageFollow, "Ativar Mímico", false, 8, function(v)
+		active = v
+		if v then
+			setFollowActive(false)
+			if not targetValid() then notify("Selecione um alvo (duplo clique)", 2.2) end
+		else
+			release()
+		end
+	end)
+	makeDropdown(pageFollow, "Lugar", { "Atrás", "Frente", "Direita", "Esquerda", "Livre" }, Config.mimicSide, 9, function(option)
+		Config.mimicSide = option
+		if Config.autoConfig then saveConfig() end
+	end)
+	makeInputRow(pageFollow, "Distância Mímico", "Ex: 4", Config.mimicDistance, 10, function(txt, tb)
+		local n = tonumber(txt)
+		if n then
+			Config.mimicDistance = n
+			if Config.autoConfig then saveConfig() end
+		end
+		tb.Text = tostring(Config.mimicDistance)
+	end)
+
+	track(RunService.Heartbeat:Connect(function()
+		if active and FollowState.Active then
+			mimicToggle.set(false)
+			active = false
+			release()
+		end
+	end))
+
+	table.insert(cleanupHooks, function()
+		active = false
+		release()
+	end)
+end)()
+
+;(function()
+	local locked = false
+	local button = Instance.new("TextButton")
+	button.Size = UDim2.new(0, 56, 0, 56)
+	button.Position = UDim2.new(Config.shiftBtnPos[1], Config.shiftBtnPos[2], Config.shiftBtnPos[3], Config.shiftBtnPos[4])
+	button.Font = Enum.Font.GothamBold
+	button.TextSize = 11
+	button.AutoButtonColor = false
+	button.ZIndex = 27
+	button.Parent = screenGui
+	round(button, 28)
+	stroke(button, THEME.White, 1.5, 0.25)
+	pressScale(button, 0.85)
+
+	local function setLock(v)
+		locked = v
+		button.Text = v and "Shift\nON" or "Shift\nOFF"
+		tween(button, TweenInfo.new(0.2), { BackgroundColor3 = v and THEME.White or THEME.Panel, TextColor3 = v and THEME.Bg or THEME.White })
+		RunService:UnbindFromRenderStep("DOXXShiftLock")
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if not v then
+			if hum then
+				hum.AutoRotate = true
+				hum.CameraOffset = Vector3.zero
+			end
+			UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+			return
+		end
+		RunService:BindToRenderStep("DOXXShiftLock", Enum.RenderPriority.Camera.Value + 1, function()
+			local c = LocalPlayer.Character
+			local h = c and c:FindFirstChildOfClass("Humanoid")
+			local r = c and c:FindFirstChild("HumanoidRootPart")
+			local cam = Workspace.CurrentCamera
+			if not h or not r or not cam or h.Health <= 0 then return end
+			h.AutoRotate = false
+			h.CameraOffset = Vector3.new(1.75, 0, 0)
+			local look = Vector3.new(cam.CFrame.LookVector.X, 0, cam.CFrame.LookVector.Z)
+			if look.Magnitude > 0.001 then r.CFrame = CFrame.lookAt(r.Position, r.Position + look) end
+			if desktopMode then UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter end
+		end)
+	end
+
+	makeSingleTouchDraggable(button, { button }, function()
+		Config.shiftLock = not locked
+		setLock(Config.shiftLock)
+		if Config.autoConfig then saveConfig() end
+	end, function(pos)
+		Config.shiftBtnPos = { pos.X.Scale, pos.X.Offset, pos.Y.Scale, pos.Y.Offset }
+		if Config.autoConfig then saveConfig() end
+	end)
+
+	makeSection(pageConfig, "Shift Lock", 10)
+	makeToggle(pageConfig, "Botão Shift Lock", Config.shiftButton, 11, function(v)
+		Config.shiftButton = v
+		button.Visible = v
+		if not v then
+			Config.shiftLock = false
+			setLock(false)
+		end
+		if Config.autoConfig then saveConfig() end
+	end)
+
+	button.Visible = Config.shiftButton
+	setLock(Config.shiftButton and Config.shiftLock)
+	table.insert(cleanupHooks, function() setLock(false) end)
+end)()
+
+local function makeRow(parent, height, order)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, height)
+	row.BackgroundColor3 = THEME.PanelAlt
+	row.BackgroundTransparency = 1
+	row.BorderSizePixel = 0
+	row.LayoutOrder = order or 0
+	row.ZIndex = 19
+	row.Parent = parent
+	round(row, 8)
+	tween(row, TweenInfo.new(Config.disableEffects and 0 or 0.35), { BackgroundTransparency = 0.25 })
+	return row
+end
+
+local function makeText(parent, text, size, position, textSize)
+	local label = Instance.new("TextLabel")
+	label.Size = size
+	label.Position = position
+	label.BackgroundTransparency = 1
+	label.Font = Enum.Font.GothamBold
+	label.Text = text
+	label.TextSize = textSize or 11
+	label.TextColor3 = THEME.White
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.TextTruncate = Enum.TextTruncate.AtEnd
+	label.ZIndex = 20
+	label.Parent = parent
+	return label
+end
+
+local function makeCell(parent, text, xScale, widthScale, y, callback)
+	local btn = makeButton(parent, text, 0, callback)
+	btn.Position = UDim2.new(xScale, 3, 0, y)
+	btn.Size = UDim2.new(widthScale, -6, 0, 30)
+	btn.ZIndex = 20
+	return btn
+end
+
+local function makeBox(parent, placeholder, order)
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(1, 0, 0, 34)
+	box.BackgroundColor3 = THEME.Bg
+	box.PlaceholderText = placeholder
+	box.PlaceholderColor3 = THEME.Silver
+	box.Text = ""
+	box.Font = Enum.Font.GothamMedium
+	box.TextSize = 11
+	box.TextColor3 = THEME.White
+	box.ClearTextOnFocus = false
+	box.LayoutOrder = order
+	box.ZIndex = 19
+	box.Parent = parent
+	round(box, 8)
+	stroke(box, THEME.Border, 1, 0.4)
+	return box
+end
+
+local function readJson(file, fallback)
+	local result = fallback
+	pcall(function()
+		if isfile and readfile and isfile(file) then
+			local data = HttpService:JSONDecode(readfile(file))
+			if type(data) == "table" then result = data end
+		end
+	end)
+	return result
+end
+
+local function writeJson(file, data)
+	if writefile then
+		pcall(function() writefile(file, HttpService:JSONEncode(data)) end)
+	end
+end
+
+local function copyText(text)
+	local copy = setclipboard or toclipboard
+	if copy then
+		pcall(copy, text)
+		notify("Copiado", 1.5)
+	end
+end
+
+;(function()
+	local TeleportService = game:GetService("TeleportService")
+	local MarketplaceService = game:GetService("MarketplaceService")
+	local FILE = "ProHub_Servers.json"
+	local servers = readJson(FILE, {})
+	local pending = nil
+
+	local actions = makeRow(pageServers, 36, 1)
+	local input = makeBox(pageServers, "PlaceId:123 JobId:abc", 2)
+	local confirm = makeRow(pageServers, 72, 4)
+	confirm.Visible = false
+	local question = makeText(confirm, "", UDim2.new(1, -16, 0, 30), UDim2.new(0, 8, 0, 2), 12)
+
+	local function ask(text, action)
+		question.Text = text
+		pending = action
+		confirm.Visible = true
+		confirm.Size = UDim2.new(1, 0, 0, 0)
+		confirm.ClipsDescendants = true
+		tween(confirm, TweenInfo.new(0.25, Enum.EasingStyle.Back), { Size = UDim2.new(1, 0, 0, 72) })
+		pageServers.CanvasPosition = Vector2.zero
+	end
+
+	local function close()
+		pending = nil
+		confirm.Visible = false
+	end
+
+	makeCell(confirm, "Sim", 0, 0.5, 36, function()
+		local action = pending
+		close()
+		if action then action() end
+	end)
+	makeCell(confirm, "Não", 0.5, 0.5, 36, close)
+
+	local function join(placeId, jobId)
+		if jobId == game.JobId then
+			notify("Você já está no servidor")
+			return
+		end
+		pcall(function() TeleportService:TeleportToPlaceInstance(placeId, jobId, LocalPlayer) end)
+	end
+
+	local list = {}
+	local function refresh()
+		for _, row in ipairs(list) do row:Destroy() end
+		table.clear(list)
+		for i, data in ipairs(servers) do
+			local row = makeRow(pageServers, 62, 4 + i)
+			table.insert(list, row)
+			makeText(row, data.Name or "Game", UDim2.new(1, -16, 0, 24), UDim2.new(0, 8, 0, 2))
+			makeCell(row, "Entrar", 0, 0.4, 28, function()
+				ask("Deseja entrar neste servidor?", function() join(data.PlaceId, data.JobId) end)
+			end)
+			makeCell(row, "Copiar", 0.4, 0.4, 28, function()
+				copyText("PlaceId:" .. data.PlaceId .. " JobId:" .. data.JobId)
+			end)
+			makeCell(row, "X", 0.8, 0.2, 28, function()
+				ask("Deseja excluir?", function()
+					local index = table.find(servers, data)
+					if index then table.remove(servers, index) end
+					writeJson(FILE, servers)
+					refresh()
+				end)
+			end)
+		end
+	end
+
+	makeCell(actions, "Salvar", 0, 0.34, 3, function()
+		local ok, info = pcall(function() return MarketplaceService:GetProductInfo(game.PlaceId) end)
+		table.insert(servers, { Name = ok and info.Name or game.Name, PlaceId = game.PlaceId, JobId = game.JobId })
+		writeJson(FILE, servers)
+		refresh()
+	end)
+	makeCell(actions, "RJ", 0.34, 0.32, 3, function()
+		ask("Deseja reentrar no servidor?", function()
+			pcall(function() TeleportService:Teleport(game.PlaceId, LocalPlayer) end)
+		end)
+	end)
+	makeCell(actions, "OK", 0.66, 0.34, 3, function()
+		local placeId = string.match(input.Text, "[Pp]lace[Ii]d:%s*(%d+)")
+		local jobId = string.match(input.Text, "[Jj]ob[Ii]d:%s*([%w%-]+)")
+		if placeId and jobId then
+			join(tonumber(placeId), jobId)
+		else
+			notify("Formato inválido")
+		end
+	end)
+	refresh()
+end)()
+
+;(function()
+	local MarketplaceService = game:GetService("MarketplaceService")
+	local FILE = "Boombox_Config_Data.json"
+	local data = readJson(FILE, {})
+	data.Favorites = data.Favorites or {}
+	data.Volume = data.Volume or 5
+	data.Speed = data.Speed or 1
+	data.Looped = data.Looped == true
+
+	local sound = SoundService:FindFirstChild("BoomboxGlobalSound")
+	if not sound then
+		sound = Instance.new("Sound")
+		sound.Name = "BoomboxGlobalSound"
+		sound.Parent = SoundService
+	end
+	sound.Volume = data.Volume / 10
+	sound.PlaybackSpeed = data.Speed
+	sound.Looped = data.Looped
+
+	local currentId, currentName, currentAuthor = "", "Nenhum Áudio", "Desconhecido"
+	local muted = {}
+	local copier = false
+	local pages, tabButtons = {}, {}
+
+	local nav = makeRow(pageBoombox, 36, 1)
+	local function showPage(index)
+		for i, page in ipairs(pages) do
+			page.Visible = i == index
+			tabButtons[i].BackgroundColor3 = i == index and THEME.White or THEME.PanelAlt
+			tabButtons[i].TextColor3 = i == index and THEME.Bg or THEME.White
+		end
+	end
+	for i, name in ipairs({ "Player", "Salvas", "Mutar", "Copiar", "Web" }) do
+		tabButtons[i] = makeCell(nav, name, (i - 1) * 0.2, 0.2, 3, function() showPage(i) end)
+		tabButtons[i].TextSize = 10
+		local page = Instance.new("Frame")
+		page.Size = UDim2.new(1, 0, 0, 0)
+		page.AutomaticSize = Enum.AutomaticSize.Y
+		page.BackgroundTransparency = 1
+		page.LayoutOrder = 2
+		page.ZIndex = 19
+		page.Parent = pageBoombox
+		local layout = Instance.new("UIListLayout")
+		layout.Padding = UDim.new(0, 8)
+		layout.SortOrder = Enum.SortOrder.LayoutOrder
+		layout.Parent = page
+		pages[i] = page
+	end
+
+	local player = makeRow(pages[1], 140, 1)
+	local avatar = Instance.new("ImageLabel")
+	avatar.Size = UDim2.new(0, 42, 0, 42)
+	avatar.Position = UDim2.new(0, 8, 0, 8)
+	avatar.BackgroundColor3 = THEME.Bg
+	avatar.ZIndex = 20
+	avatar.Parent = player
+	round(avatar, 8)
+	local title = makeText(player, "Nenhum Áudio Tocando", UDim2.new(1, -96, 0, 22), UDim2.new(0, 58, 0, 8), 12)
+	local author = makeText(player, "Por: ---", UDim2.new(1, -96, 0, 18), UDim2.new(0, 58, 0, 30), 10)
+
+	local bars = {}
+	for i = 1, 28 do
+		local bar = Instance.new("Frame")
+		bar.AnchorPoint = Vector2.new(0, 1)
+		bar.Position = UDim2.new((i - 1) / 28, 1, 0, 104)
+		bar.Size = UDim2.new(1 / 28, -2, 0, 4)
+		bar.BackgroundColor3 = THEME.White
+		bar.BorderSizePixel = 0
+		bar.ZIndex = 20
+		bar.Parent = player
+		round(bar, 2)
+		bars[i] = bar
+	end
+
+	local timeline = makeRow(player, 4, 0)
+	timeline.Position = UDim2.new(0, 8, 0, 114)
+	timeline.Size = UDim2.new(1, -16, 0, 4)
+	local progress = Instance.new("Frame")
+	progress.Size = UDim2.new(0, 0, 1, 0)
+	progress.BackgroundColor3 = THEME.White
+	progress.BorderSizePixel = 0
+	progress.ZIndex = 21
+	progress.Parent = timeline
+	local clockLabel = makeText(player, "00:00 / 00:00", UDim2.new(1, -16, 0, 18), UDim2.new(0, 8, 0, 120), 10)
+
+	local refreshFavorites
+
+	local function findFavorite(id)
+		for _, item in ipairs(data.Favorites) do
+			if item.id == id then return item end
+		end
+	end
+
+	local star
+	local function refreshStar()
+		local item = findFavorite(currentId)
+		star.Text = item and item.active and "Salva" or "Salvar"
+	end
+
+	local idBox = makeBox(pages[1], "Cole o ID do Áudio...", 2)
+	local controls = makeRow(pages[1], 72, 3)
+	local playButton
+
+	local function playAudio(raw)
+		local id = tostring(raw):match("%d+")
+		if not id then
+			title.Text = "Digite um ID numérico!"
+			return
+		end
+		currentId, currentName, currentAuthor = id, "Áudio " .. id, "Desconhecido"
+		title.Text = "Tocando ID: " .. id
+		author.Text = "Por: Buscando..."
+		avatar.Image = ""
+		sound:Stop()
+		sound.SoundId = "rbxassetid://" .. id
+		sound.TimePosition = 0
+		sound:Play()
+		playButton.Text = "Parar"
+		task.spawn(function()
+			local ok, info = pcall(function()
+				return MarketplaceService:GetProductInfo(tonumber(id), Enum.InfoType.Asset)
+			end)
+			if currentId ~= id then return end
+			if ok and info then
+				currentName = info.Name or currentName
+				local creator = info.Creator or {}
+				currentAuthor = creator.Name or "Roblox"
+				local creatorId = creator.CreatorTargetId or creator.TargetId or creator.Id
+				if creatorId and creatorId > 0 then
+					local kind = creator.CreatorType == "Group" and "GroupIcon" or "AvatarHeadShot"
+					avatar.Image = "rbxthumb://type=" .. kind .. "&id=" .. creatorId .. "&w=150&h=150"
+				end
+			end
+			title.Text = currentName
+			author.Text = "Por: " .. currentAuthor
+			refreshStar()
+		end)
+	end
+
+	star = makeCell(player, "Salvar", 0, 1, 8, function()
+		if currentId == "" then return end
+		local item = findFavorite(currentId)
+		if item then
+			item.active = not item.active
+		else
+			table.insert(data.Favorites, { id = currentId, name = currentName, author = currentAuthor, active = true })
+		end
+		writeJson(FILE, data)
+		refreshStar()
+		refreshFavorites()
+	end)
+	star.Position = UDim2.new(1, -58, 0, 8)
+	star.Size = UDim2.new(0, 50, 0, 30)
+
+	playButton = makeCell(controls, "Tocar", 0, 0.34, 3, function()
+		if sound.IsPlaying then
+			sound:Stop()
+			playButton.Text = "Tocar"
+			title.Text = "Música Parada"
+		elseif idBox.Text ~= "" then
+			playAudio(idBox.Text)
+		end
+	end)
+	local loopButton
+	loopButton = makeCell(controls, data.Looped and "Loop: ON" or "Loop: OFF", 0.34, 0.32, 3, function()
+		data.Looped = not data.Looped
+		sound.Looped = data.Looped
+		loopButton.Text = data.Looped and "Loop: ON" or "Loop: OFF"
+		writeJson(FILE, data)
+	end)
+	local speeds = { 1, 1.25, 1.5, 2 }
+	local speedButton
+	speedButton = makeCell(controls, "Vel: " .. data.Speed .. "x", 0.66, 0.34, 3, function()
+		data.Speed = speeds[(table.find(speeds, data.Speed) or 1) % #speeds + 1]
+		sound.PlaybackSpeed = data.Speed
+		speedButton.Text = "Vel: " .. data.Speed .. "x"
+		writeJson(FILE, data)
+	end)
+	local volumeLabel = makeText(controls, "", UDim2.new(0.4, 0, 0, 30), UDim2.new(0.3, 0, 0, 38))
+	volumeLabel.TextXAlignment = Enum.TextXAlignment.Center
+	local function setVolume(value)
+		data.Volume = math.clamp(value, 0, 10)
+		sound.Volume = data.Volume / 10
+		volumeLabel.Text = "Volume " .. data.Volume .. "/10"
+		writeJson(FILE, data)
+	end
+	makeCell(controls, "-", 0, 0.3, 38, function() setVolume(data.Volume - 1) end)
+	makeCell(controls, "+", 0.7, 0.3, 38, function() setVolume(data.Volume + 1) end)
+	setVolume(data.Volume)
+
+	local search = makeBox(pages[2], "Pesquisar nas Músicas Salvas...", 0)
+	local favoriteRows = {}
+	refreshFavorites = function()
+		for _, row in ipairs(favoriteRows) do row:Destroy() end
+		table.clear(favoriteRows)
+		local filter = search.Text:lower()
+		for i, item in ipairs(data.Favorites) do
+			local text = item.name .. " (" .. (item.author or "Roblox") .. ")"
+			if item.active and text:lower():find(filter, 1, true) then
+				local row = makeRow(pages[2], 62, i)
+				table.insert(favoriteRows, row)
+				makeText(row, text, UDim2.new(1, -16, 0, 24), UDim2.new(0, 8, 0, 2))
+				makeCell(row, "Tocar", 0, 0.5, 28, function()
+					showPage(1)
+					playAudio(item.id)
+				end)
+				makeCell(row, "Remover", 0.5, 0.5, 28, function()
+					item.active = false
+					writeJson(FILE, data)
+					refreshStar()
+					refreshFavorites()
+				end)
+			end
+		end
+	end
+	track(search:GetPropertyChangedSignal("Text"):Connect(refreshFavorites))
+	refreshFavorites()
+
+	local function setVolumeOf(plr, volume)
+		if not plr.Character then return end
+		for _, desc in ipairs(plr.Character:GetDescendants()) do
+			if desc:IsA("Sound") then desc.Volume = volume end
+		end
+	end
+
+	local muteRows = {}
+	local function refreshMutes()
+		for _, row in ipairs(muteRows) do row:Destroy() end
+		table.clear(muteRows)
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer then
+				local row = makeRow(pages[3], 44)
+				table.insert(muteRows, row)
+				local head = Instance.new("ImageLabel")
+				head.Size = UDim2.new(0, 34, 0, 34)
+				head.Position = UDim2.new(0, 5, 0, 5)
+				head.BackgroundColor3 = THEME.Bg
+				head.Image = "rbxthumb://type=AvatarHeadShot&id=" .. plr.UserId .. "&w=150&h=150"
+				head.ZIndex = 20
+				head.Parent = row
+				round(head, 17)
+				makeText(row, plr.DisplayName .. " (@" .. plr.Name .. ")", UDim2.new(0.62, -48, 1, 0), UDim2.new(0, 45, 0, 0))
+				local btn
+				btn = makeCell(row, muted[plr.UserId] and "MUTADO" or "MUTAR", 0.62, 0.38, 7, function()
+					muted[plr.UserId] = not muted[plr.UserId]
+					btn.Text = muted[plr.UserId] and "MUTADO" or "MUTAR"
+					setVolumeOf(plr, muted[plr.UserId] and 0 or 1)
+				end)
+			end
+		end
+	end
+	track(Players.PlayerAdded:Connect(refreshMutes))
+	track(Players.PlayerRemoving:Connect(function()
+		task.defer(refreshMutes)
+	end))
+	refreshMutes()
+
+	local card = makeRow(pages[4], 70, 1)
+	local status = makeText(card, "Status: Desativado", UDim2.new(1, -16, 0, 28), UDim2.new(0, 8, 0, 2))
+	local copierButton
+	copierButton = makeCell(card, "ATIVAR MODO CLIQUE", 0, 1, 34, function()
+		copier = not copier
+		copierButton.Text = copier and "DESATIVAR MODO CLIQUE" or "ATIVAR MODO CLIQUE"
+		status.Text = copier and "Status: Ativo! Clique em qualquer player." or "Status: Desativado"
+	end)
+
+	local function trackId(character)
+		for _, obj in ipairs(character:GetDescendants()) do
+			local raw
+			if obj:IsA("Sound") then
+				raw = obj.SoundId
+			elseif obj:IsA("StringValue") or obj:IsA("IntValue") then
+				local name = obj.Name:lower()
+				if name:find("track") or name:find("sound") or name:find("music") or name:find("audio") then
+					raw = tostring(obj.Value)
+				end
+			end
+			local number = raw and raw:match("%d+")
+			if number and #number >= 7 then return number end
+		end
+	end
+
+	track(UserInputService.InputBegan:Connect(function(input, processed)
+		if processed or not copier then return end
+		if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+		local target = playerFromScreenPos(input.Position)
+		if not target or not target.Character then return end
+		local id = trackId(target.Character)
+		if id then
+			copyText(id)
+			status.Text = "Copiado ID: " .. id
+		else
+			status.Text = "O jogador não está tocando áudio!"
+		end
+	end))
+
+	local query = makeBox(pages[5], "Digite o nome da música ou criador...", 1)
+	local searchRow = makeRow(pages[5], 36, 2)
+	local results = {}
+	local request = 0
+
+	local function webSearch()
+		request += 1
+		local mine = request
+		for _, row in ipairs(results) do row:Destroy() end
+		table.clear(results)
+		if query.Text == "" then return end
+		local function message(text)
+			local row = makeRow(pages[5], 32, 3)
+			makeText(row, text, UDim2.new(1, -16, 1, 0), UDim2.new(0, 8, 0, 0))
+			table.insert(results, row)
+			return row
+		end
+		local loading = message("Buscando e filtrando IDs válidos...")
+		local response
+		for _, host in ipairs({ "catalog.roproxy.com", "catalog.roblox.com" }) do
+			local ok, body = pcall(function()
+				return game:HttpGet("https://" .. host .. "/v1/search/items?category=Audio&keyword=" .. HttpService:UrlEncode(query.Text) .. "&limit=15")
+			end)
+			if ok and body and #body > 10 then
+				response = body
+				break
+			end
+		end
+		if mine ~= request then return end
+		loading:Destroy()
+		local ok, decoded = pcall(function() return HttpService:JSONDecode(response) end)
+		if not ok or not decoded or not decoded.data then
+			message("Erro ao buscar na Web (Proxy Offline ou sem resposta).")
+			return
+		end
+		local found = 0
+		for _, item in ipairs(decoded.data) do
+			local okInfo, info = pcall(function()
+				return MarketplaceService:GetProductInfo(item.id, Enum.InfoType.Asset)
+			end)
+			if mine ~= request then return end
+			if okInfo and info and (info.AssetTypeId == 3 or info.AssetTypeId == 62) then
+				found += 1
+				local row = makeRow(pages[5], 76, 3 + found)
+				table.insert(results, row)
+				makeText(row, info.Name or "Áudio", UDim2.new(1, -16, 0, 22), UDim2.new(0, 8, 0, 2))
+				makeText(row, "Por: " .. ((info.Creator and info.Creator.Name) or "Roblox") .. " | ID: " .. item.id, UDim2.new(1, -16, 0, 16), UDim2.new(0, 8, 0, 23), 10)
+				makeCell(row, "Tocar", 0, 0.5, 42, function()
+					showPage(1)
+					playAudio(item.id)
+				end)
+				makeCell(row, "Copiar", 0.5, 0.5, 42, function() copyText(tostring(item.id)) end)
+			end
+		end
+		if found == 0 then message("Nenhum ID ativo/desbanido encontrado para essa busca.") end
+	end
+
+	makeCell(searchRow, "Buscar", 0, 1, 3, webSearch)
+	track(query.FocusLost:Connect(function(enter)
+		if enter then webSearch() end
+	end))
+
+	track(RunService.Heartbeat:Connect(function()
+		local loud = sound.IsPlaying and math.clamp(sound.PlaybackLoudness / 400, 0, 1) or 0
+		for i, bar in ipairs(bars) do
+			local height = math.clamp(loud * 40 * math.sin(i / 28 * math.pi) + loud * 8 * math.sin(os.clock() * 12 + i * 0.4), 4, 44)
+			bar.Size = bar.Size:Lerp(UDim2.new(1 / 28, -2, 0, height), 0.35)
+		end
+		local length = sound.TimeLength
+		local position = sound.IsPlaying and sound.TimePosition or 0
+		progress.Size = UDim2.new(length > 0 and position / length or 0, 0, 1, 0)
+		clockLabel.Text = string.format("%02d:%02d / %02d:%02d", position // 60, position % 60, length // 60, length % 60)
+		if not sound.IsPlaying then playButton.Text = "Tocar" end
+		for userId, isMuted in pairs(muted) do
+			local plr = isMuted and Players:GetPlayerByUserId(userId)
+			if plr then setVolumeOf(plr, 0) end
+		end
+	end))
+
+	showPage(1)
+	table.insert(cleanupHooks, function() sound:Stop() end)
+end)()
+
 local function cleanup()
+	for _, hook in ipairs(cleanupHooks) do pcall(hook) end
 	stopFollow()
 	for k in pairs(Config.emoteLoops) do
 		Config.emoteLoops[k] = false
@@ -2086,38 +3063,55 @@ if getgenv then
 	getgenv().__doxxHuberCleanup = cleanup
 end
 
-local finishedLoading = false
-local function finishLoadingScreen()
-	if finishedLoading then return end
-	finishedLoading = true
-	pcall(function()
-		if loadingFrame and loadingFrame.Parent then
-			loadingFrame:Destroy()
-		end
-	end)
-	setWindowOpen(true)
-end
-
-if Config.disableEffects then
-	barFill.Size = UDim2.new(1, 0, 1, 0)
-	finishLoadingScreen()
-else
-	local fillTween = tween(barFill, TweenInfo.new(1.0, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), { Size = UDim2.new(1, 0, 1, 0) })
-	task.delay(1.85, finishLoadingScreen)
-	fillTween.Completed:Connect(function()
-		task.delay(0.25, function()
-			if finishedLoading or not loadingFrame.Parent then return end
-			local fade = tween(loadingFrame, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 1 })
-			for _, d in ipairs(loadingFrame:GetDescendants()) do
-				if d:IsA("TextLabel") then
-					tween(d, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { TextTransparency = 1 })
-				elseif d:IsA("ImageLabel") then
-					tween(d, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { ImageTransparency = 1 })
-				elseif d:IsA("Frame") then
-					tween(d, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 1 })
+task.spawn(function()
+	local assetMap = {
+		{ "loading", "loading.png", function() return loadingImg end },
+		{ "header", "header.png", function() return logoIcon end },
+		{ "bg", "bg_float.png", function() return windowBgImg end },
+		{ "toggle", "toggle_btn.jpg", function() return floatToggleBtn end },
+	}
+	local total = #assetMap
+	local done = 0
+	for _, entry in ipairs(assetMap) do
+		task.spawn(function()
+			local okLoad, loaded = pcall(loadAssetImage, entry[1], entry[2], "")
+			if okLoad and loaded ~= "" then
+				ASSETS[entry[1]] = loaded
+				local target = entry[3]()
+				if target then
+					pcall(function()
+						target.Image = loaded
+						local glyph = target:FindFirstChild("Glyph")
+						if glyph then
+							glyph.Visible = false
+						end
+					end)
 				end
 			end
-			fade.Completed:Connect(finishLoadingScreen)
+			done += 1
 		end)
-	end)
-end
+	end
+	while not finishedLoading do
+		local elapsed = os.clock() - loadingStartedAt
+		local progress = math.min(math.min(elapsed / LOADING_MIN_TIME, 1), done / total)
+		pcall(function()
+			barFill.Size = UDim2.new(progress, 0, 1, 0)
+			if done >= total then
+				loadingStatus.Text = "Pronto"
+			else
+				loadingStatus.Text = "Baixando imagem " .. tostring(math.min(done + 1, total)) .. "/" .. tostring(total) .. "..."
+			end
+			if elapsed >= LOADING_MIN_TIME then
+				skipLoadingBtn.Visible = true
+			end
+		end)
+		if done >= total and elapsed >= LOADING_MIN_TIME then
+			break
+		end
+		task.wait(0.05)
+	end
+	if not finishedLoading then
+		task.wait(0.2)
+		finishLoadingScreen()
+	end
+end)
