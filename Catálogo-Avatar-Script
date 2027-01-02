@@ -1,0 +1,1560 @@
+--[[
+  LOCAL AVATAR CREATOR (client-side). Nada é comprado nem replicado.
+  1 Estado | 2 Acessórios | 3 Corpo e cabeça | 4 Equipar | 5 Cores | 6 UI base | 7 Prévia
+  8 Dados (JSON), skins e jogadores | 9 Menus | 10 Catálogo | 11 Editor 3D | 12 Abas | 13 Layout e respawn
+]]
+local Players = game:GetService("Players")
+local AES = game:GetService("AvatarEditorService")
+local MPS = game:GetService("MarketplaceService")
+local AssetService = game:GetService("AssetService")
+local UIS = game:GetService("UserInputService")
+local TS = game:GetService("TweenService")
+local LP = Players.LocalPlayer
+
+local env = (getgenv and getgenv()) or _G
+if env.LAC_Cleanup then pcall(env.LAC_Cleanup) end
+local conns, alive = {}, true
+local function on(signal, fn) local c = signal:Connect(fn); table.insert(conns, c); return c end
+
+---------------------------------------------------------------- 1 Estado
+local ops = {}        -- chave -> {id, slot, undo}
+local edits = {}      -- nome do acessório -> {pos, rot, scale}
+local bases = setmetatable({}, {__mode = "k"})
+local removed = {}    -- acessórios originais ocultados
+local colors = {}     -- grupo -> Color3
+local originalColors = {}
+local toast, refreshPreview = function() end, function() end
+
+local target -- modelo temporário usado para montar prévias
+local function char() return target or LP.Character end
+local function hum() local c = char(); return c and c:FindFirstChildOfClass("Humanoid") end
+local function isR15() local h = hum(); return h and h.RigType == Enum.HumanoidRigType.R15 end
+
+local assetCache, infoCache, bundleCache, loading = {}, {}, {}, {}
+local function fetch(id)
+	while loading[id] do task.wait(0.05) end
+	if assetCache[id] then return true end
+	loading[id] = true
+	local ok, objs = pcall(function() return game:GetObjects("rbxassetid://" .. id) end)
+	if ok and objs and #objs > 0 then
+		local folder = Instance.new("Folder")
+		for _, o in ipairs(objs) do o.Parent = folder end
+		assetCache[id] = folder
+	end
+	loading[id] = nil
+	return assetCache[id] ~= nil
+end
+local function loadAsset(id)
+	if not fetch(id) then return nil, "Não foi possível carregar o asset (privado, moderado ou sem GetObjects)." end
+	return assetCache[id]:Clone()
+end
+local function getInfo(id)
+	if not infoCache[id] then
+		local ok, info = pcall(function() return MPS:GetProductInfo(id) end)
+		if ok then infoCache[id] = info end
+	end
+	return infoCache[id]
+end
+local function getBundle(id)
+	if not bundleCache[id] then
+		local ok, d = pcall(function() return AssetService:GetBundleDetailsAsync(id) end)
+		if ok then bundleCache[id] = d end
+	end
+	return bundleCache[id]
+end
+-- baixa vários itens ao mesmo tempo (4 por vez), com limite de espera
+local function preload(items, progress)
+	local nextIndex, done, total, limit = 0, 0, #items, os.clock() + 45
+	for _ = 1, math.min(4, total) do
+		task.spawn(function()
+			while nextIndex < total do
+				nextIndex = nextIndex + 1
+				local id = items[nextIndex].id
+				getInfo(id); fetch(id)
+				done = done + 1
+				if progress then progress(done, total) end
+			end
+		end)
+	end
+	while done < total and os.clock() < limit do task.wait(0.1) end
+end
+
+---------------------------------------------------------------- 2 Acessórios
+local function findBodyAttachment(c, name)
+	for _, d in ipairs(c:GetDescendants()) do
+		if d:IsA("Attachment") and d.Name == name and d.Parent:IsA("BasePart") and d.Parent.Parent == c then
+			return d
+		end
+	end
+end
+
+local function getBase(acc)
+	local h = acc:FindFirstChild("Handle")
+	local c = char()
+	if not h or not c then return end
+	if bases[acc] then return bases[acc] end
+	local att = h:FindFirstChildOfClass("Attachment")
+	local weld
+	for _, d in ipairs(h:GetChildren()) do
+		if d:IsA("Weld") then weld = d end
+		if d:IsA("RigidConstraint") then d.Enabled = false end
+	end
+	local handleC, bodyC, bodyPart
+	if weld and weld.Part0 and weld.Part1 then
+		if weld.Part0 == h then handleC, bodyC, bodyPart = weld.C0, weld.C1, weld.Part1
+		else handleC, bodyC, bodyPart = weld.C1, weld.C0, weld.Part0 end
+	end
+	local bodyAtt = att and findBodyAttachment(c, att.Name)
+	if bodyAtt then handleC, bodyC, bodyPart = att.CFrame, bodyAtt.CFrame, bodyAtt.Parent end
+	if not bodyPart then
+		bodyPart = c:FindFirstChild("Head")
+		if not bodyPart then return end
+		handleC, bodyC = acc.AttachmentPoint, CFrame.new(0, 0.5, 0)
+	end
+	if weld then weld:Destroy() end
+	weld = Instance.new("Weld")
+	weld.Name = "AccessoryWeld"
+	weld.Part0, weld.Part1 = h, bodyPart
+	weld.C0, weld.C1 = handleC, bodyC
+	weld.Parent = h
+	local mesh = h:FindFirstChildOfClass("SpecialMesh")
+	bases[acc] = {h = h, weld = weld, handleC = handleC, bodyC = bodyC, att = bodyAtt and bodyAtt.Name,
+		size = h.Size, mesh = mesh, meshScale = mesh and mesh.Scale, meshOffset = mesh and mesh.Offset}
+	return bases[acc]
+end
+
+local function applyEdit(acc, e)
+	local b = getBase(acc)
+	if not b then return false end
+	e = e or edits[acc.Name] or {pos = Vector3.zero, rot = Vector3.zero, scale = Vector3.one}
+	if b.mesh then
+		b.mesh.Scale = b.meshScale * e.scale
+		b.mesh.Offset = b.meshOffset * e.scale
+	else
+		b.h.Size = b.size * e.scale
+	end
+	local bodyC = b.bodyC
+	if b.att then
+		local a = findBodyAttachment(char(), b.att)
+		if a then bodyC = a.CFrame; b.weld.Part1 = a.Parent end
+	end
+	b.weld.C0 = CFrame.new(b.handleC.Position * e.scale) * b.handleC.Rotation
+	b.weld.C1 = bodyC * CFrame.new(e.pos)
+		* CFrame.Angles(math.rad(e.rot.X), math.rad(e.rot.Y), math.rad(e.rot.Z))
+	b.h.CFrame = b.weld.Part1.CFrame * b.weld.C1 * b.weld.C0:Inverse()
+	return true
+end
+
+local function reweldAll()
+	for _, a in ipairs(char():GetChildren()) do
+		local h = a:IsA("Accessory") and a:FindFirstChild("Handle")
+		if h and not h:FindFirstChildOfClass("WrapLayer") then applyEdit(a) end
+	end
+end
+
+---------------------------------------------------------------- 3 Corpo e cabeça
+local slots = {
+	Head = {"Head"},
+	Torso = {"UpperTorso", "LowerTorso", "Torso"},
+	LeftArm = {"LeftUpperArm", "LeftLowerArm", "LeftHand", "Left Arm"},
+	RightArm = {"RightUpperArm", "RightLowerArm", "RightHand", "Right Arm"},
+	LeftLeg = {"LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "Left Leg"},
+	RightLeg = {"RightUpperLeg", "RightLowerLeg", "RightFoot", "Right Leg"},
+}
+
+local function fixRig()
+	local c, h = char(), hum()
+	for _, m in ipairs(c:GetDescendants()) do
+		if m:IsA("Motor6D") and m.Part0 and m.Part1 then
+			local a0 = m.Part0:FindFirstChild(m.Name .. "RigAttachment")
+			local a1 = m.Part1:FindFirstChild(m.Name .. "RigAttachment")
+			if a0 and a1 then m.C0, m.C1 = a0.CFrame, a1.CFrame end
+		end
+	end
+	if isR15() then
+		pcall(function()
+			local function y(p, a) return c[p][a .. "RigAttachment"].Position.Y end
+			local foot = y("HumanoidRootPart", "Root") - y("LowerTorso", "Root") + y("LowerTorso", "RightHip")
+				- y("RightUpperLeg", "RightHip") + y("RightUpperLeg", "RightKnee") - y("RightLowerLeg", "RightKnee")
+				+ y("RightLowerLeg", "RightAnkle") - y("RightFoot", "RightAnkle") - c.RightFoot.Size.Y / 2
+			h.HipHeight = -foot - c.HumanoidRootPart.Size.Y / 2
+		end)
+	end
+	reweldAll()
+end
+
+-- Troca a malha de um MeshPart e devolve a função que desfaz
+local function swapMesh(part, src)
+	local backup = part:Clone()
+	local function copy(from)
+		part:ApplyMesh(from)
+		part.Size, part.TextureID = from.Size, from.TextureID
+		for _, x in ipairs(part:GetChildren()) do
+			if x:IsA("SurfaceAppearance") or x:IsA("FaceControls") or x:IsA("WrapTarget") then x:Destroy() end
+		end
+		for _, x in ipairs(from:GetChildren()) do
+			if x:IsA("SurfaceAppearance") or x:IsA("FaceControls") or x:IsA("WrapTarget") then
+				x:Clone().Parent = part
+			elseif x:IsA("Attachment") then
+				local a = part:FindFirstChild(x.Name)
+				if a then a.CFrame = x.CFrame end
+			end
+		end
+	end
+	copy(src)
+	return function() if part.Parent then copy(backup) end end
+end
+
+local function applyHead(obj)
+	local head = char():FindFirstChild("Head")
+	if not head then return nil, "Cabeça não encontrada." end
+	local mp, sm
+	for _, d in ipairs(obj:GetDescendants()) do
+		if d:IsA("MeshPart") and d.Name == "Head" then mp = d end
+		if d:IsA("SpecialMesh") then sm = d end
+	end
+	local oldMesh = head:FindFirstChildOfClass("SpecialMesh")
+	local face = head:FindFirstChild("face")
+	local undoMesh, new
+	if mp and head:IsA("MeshPart") then
+		undoMesh = swapMesh(head, mp)
+		if oldMesh then oldMesh.Parent = nil end
+	elseif sm then
+		if oldMesh then oldMesh.Parent = nil end
+		new = sm:Clone(); new.Parent = head
+	else
+		return nil, "Essa cabeça não é compatível com este rig."
+	end
+	local faceT = face and face.Transparency
+	if face and mp then face.Transparency = 1 end
+	return function()
+		if new then new:Destroy() end
+		if undoMesh then undoMesh() end
+		if oldMesh then oldMesh.Parent = head end
+		if face then face.Transparency = faceT end
+	end
+end
+
+local function applyBody(obj, slot)
+	local c, undos = char(), {}
+	if isR15() then
+		local folder = obj:FindFirstChild("R15ArtistIntent", true) or obj:FindFirstChild("R15Fixed", true)
+			or obj:FindFirstChild("R15", true) or obj
+		for _, name in ipairs(slots[slot]) do
+			local src, dst = folder:FindFirstChild(name, true), c:FindFirstChild(name)
+			if src and dst and src:IsA("MeshPart") and dst:IsA("MeshPart") then
+				table.insert(undos, swapMesh(dst, src))
+			end
+		end
+	else
+		for _, m in ipairs(obj:GetDescendants()) do
+			if m:IsA("CharacterMesh") and m.BodyPart.Name == slot then
+				local hidden = {}
+				for _, x in ipairs(c:GetChildren()) do
+					if x:IsA("CharacterMesh") and x.BodyPart == m.BodyPart then table.insert(hidden, x); x.Parent = nil end
+				end
+				local n = m:Clone(); n.Parent = c
+				table.insert(undos, function()
+					n:Destroy()
+					for _, x in ipairs(hidden) do x.Parent = c end
+				end)
+			end
+		end
+	end
+	if #undos == 0 then return nil, "Peça sem versão compatível com seu rig." end
+	return function() for _, u in ipairs(undos) do pcall(u) end end
+end
+
+---------------------------------------------------------------- 4 Equipar
+local accTypes = {[8]=1,[41]=1,[42]=1,[43]=1,[44]=1,[45]=1,[46]=1,[47]=1,
+	[64]=1,[65]=1,[66]=1,[67]=1,[68]=1,[69]=1,[70]=1,[71]=1,[72]=1}
+local clothing = {[2]="ShirtGraphic", [11]="Shirt", [12]="Pants"}
+local bodySlots = {[27]="Torso",[28]="RightArm",[29]="LeftArm",[30]="LeftLeg",[31]="RightLeg"}
+
+local function removeOp(key)
+	local op = ops[key]
+	if not op then return end
+	ops[key] = nil
+	pcall(op.undo)
+	pcall(fixRig)
+	refreshPreview()
+end
+
+local function equipAsset(id, onlySlot, force, bundle)
+	local c = char()
+	if not c or not hum() then return false, "Personagem indisponível." end
+	local info = getInfo(id)
+	if not info then return false, "ID inválido ou falha na consulta." end
+	local t = info.AssetTypeId
+	local slot = bodySlots[t] or ((t == 17 or t == 79) and "Head") or nil
+	if onlySlot and slot ~= onlySlot then return false, nil end
+	if not (accTypes[t] or clothing[t] or slot or t == 18) then
+		return false, "Este item não é equipável (tipo " .. tostring(t) .. ")."
+	end
+	if not force and t >= 64 and t <= 72 and not isR15() then return false, "Roupas 3D exigem R15." end
+	local obj, err = loadAsset(id)
+	if not obj then return false, err end
+
+	local key, undo, accObj
+	if accTypes[t] then
+		key = "acc:" .. id
+		removeOp(key)
+		local acc = obj:FindFirstChildWhichIsA("Accessory", true)
+		if not acc or not acc:FindFirstChild("Handle") then return false, "Acessório sem Handle." end
+		for _, d in ipairs(acc:GetDescendants()) do
+			if d:IsA("BasePart") then d.CanCollide, d.Massless, d.Anchored, d.CanTouch = false, true, false, false end
+			if d:IsA("LuaSourceContainer") or d.Name == "AccessoryWeld" then d:Destroy() end
+		end
+		acc.Parent = c
+		if not applyEdit(acc) then acc:Destroy(); return false, "Sem ponto de fixação compatível." end
+		accObj = acc
+		undo = function() acc:Destroy() end
+	elseif clothing[t] then
+		key = clothing[t]
+		local item = obj:FindFirstChildWhichIsA(key, true)
+		if not item then return false, "Roupa não carregada." end
+		removeOp(key)
+		local old = c:FindFirstChildOfClass(key)
+		if old then old.Parent = nil end
+		item.Parent = c
+		undo = function() item:Destroy(); if old then old.Parent = c end end
+	elseif t == 18 then
+		key = "face"
+		removeOp(key)
+		local decal, head = obj:FindFirstChildWhichIsA("Decal", true), c:FindFirstChild("Head")
+		local face = head and head:FindFirstChild("face")
+		if not decal or not face then return false, "Rostos clássicos não funcionam em cabeça dinâmica/MeshPart." end
+		local old = face.Texture
+		face.Texture = decal.Texture
+		undo = function() face.Texture = old end
+	else
+		key = "part:" .. slot
+		removeOp(key)
+		if slot == "Head" then undo, err = applyHead(obj) else undo, err = applyBody(obj, slot) end
+		if not undo then return false, err end
+	end
+	ops[key] = {id = id, slot = onlySlot, bundle = bundle, type = t, acc = accObj, name = info.Name, undo = undo}
+	if slot then fixRig() end
+	refreshPreview()
+	return true, info.Name .. " equipado"
+end
+
+local function equipBundle(id, onlySlot, force)
+	local det = getBundle(id)
+	if not det then return false, "Pacote não encontrado." end
+	local count, lastErr = 0, nil
+	for _, it in ipairs(det.Items) do
+		if it.Type == "Asset" then
+			local s, msg = equipAsset(it.Id, onlySlot, force, id)
+			if s then count = count + 1 elseif msg then lastErr = msg end
+		end
+	end
+	if count == 0 then return false, lastErr or "Nenhuma peça compatível neste pacote." end
+	return true, count .. " peça(s) de " .. det.Name
+end
+
+---------------------------------------------------------------- 5 Cores
+local groups = {"Head", "Torso", "LeftArm", "RightArm", "LeftLeg", "RightLeg"}
+local function paint(group, color)
+	local c = char()
+	if not c then return end
+	local bc = c:FindFirstChildOfClass("BodyColors")
+	if bc then bc[group .. "Color3"] = color end
+	for _, n in ipairs(slots[group]) do
+		local p = c:FindFirstChild(n)
+		if p then
+			originalColors[n] = originalColors[n] or p.Color
+			p.Color = color
+		end
+	end
+end
+local function restoreColors()
+	local c = char()
+	local bc = c:FindFirstChildOfClass("BodyColors")
+	for g, names in pairs(slots) do
+		for _, n in ipairs(names) do
+			local p = c:FindFirstChild(n)
+			if p and originalColors[n] then
+				p.Color = originalColors[n]
+				if bc then bc[g .. "Color3"] = originalColors[n] end
+			end
+		end
+	end
+	colors = {}
+	refreshPreview()
+end
+
+---------------------------------------------------------------- 6 UI base
+local openItem
+local BG, PANEL, CARD = Color3.fromRGB(10,10,12), Color3.fromRGB(18,18,21), Color3.fromRGB(28,28,32)
+local RED, WHITE, GREY = Color3.fromRGB(225,35,55), Color3.new(1,1,1), Color3.fromRGB(150,150,158)
+
+local function new(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do o[k] = v end
+	o.Parent = parent
+	return o
+end
+local function round(o, r) new("UICorner", {CornerRadius = UDim.new(0, r or 8)}, o); return o end
+local function glow(o, tr) new("UIStroke", {Color = RED, Transparency = tr or 0.6, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, o) end
+local function tween(o, p, t) TS:Create(o, TweenInfo.new(t or 0.18, Enum.EasingStyle.Quad), p):Play() end
+local function button(parent, text, size, fn, color)
+	local base = color or CARD
+	local b = round(new("TextButton", {Text = text, Size = size, BackgroundColor3 = base, TextColor3 = WHITE,
+		Font = Enum.Font.GothamMedium, TextSize = 12, AutoButtonColor = false, TextWrapped = true}, parent))
+	local scale = new("UIScale", {}, b)
+	b.MouseEnter:Connect(function() tween(b, {BackgroundColor3 = base:Lerp(RED, 0.35)}) end)
+	b.MouseLeave:Connect(function() tween(b, {BackgroundColor3 = base}); tween(scale, {Scale = 1}) end)
+	b.MouseButton1Down:Connect(function() tween(scale, {Scale = 0.95}, 0.08) end)
+	b.MouseButton1Up:Connect(function() tween(scale, {Scale = 1}, 0.1) end)
+	if fn then b.Activated:Connect(fn) end
+	return b
+end
+local function textbox(parent, hint, size)
+	local t = round(new("TextBox", {PlaceholderText = hint, Text = "", Size = size, BackgroundColor3 = CARD,
+		TextColor3 = WHITE, PlaceholderColor3 = GREY, Font = Enum.Font.Gotham, TextSize = 13, ClearTextOnFocus = false}, parent))
+	return t
+end
+local function list(parent, horizontal, pad)
+	return new("UIListLayout", {Padding = UDim.new(0, pad or 5), SortOrder = Enum.SortOrder.LayoutOrder,
+		FillDirection = horizontal and Enum.FillDirection.Horizontal or Enum.FillDirection.Vertical}, parent)
+end
+local function scroller(parent, size, horizontal)
+	return new("ScrollingFrame", {Size = size, BackgroundTransparency = 1, BorderSizePixel = 0, CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = horizontal and Enum.AutomaticSize.X or Enum.AutomaticSize.Y,
+		ScrollingDirection = horizontal and Enum.ScrollingDirection.X or Enum.ScrollingDirection.Y,
+		ScrollBarThickness = 3, ScrollBarImageColor3 = RED}, parent)
+end
+local function clear(f)
+	for _, x in ipairs(f:GetChildren()) do if x:IsA("GuiObject") then x:Destroy() end end
+end
+
+local gui = new("ScreenGui", {Name = "LocalAvatarCreator", ResetOnSpawn = false, IgnoreGuiInset = false,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 50}, nil)
+local parented = pcall(function() gui.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
+if not parented then gui.Parent = LP:WaitForChild("PlayerGui") end
+
+local win = round(new("Frame", {BackgroundColor3 = BG, Visible = false, ClipsDescendants = true}, gui), 14)
+glow(win, 0.3)
+local winScale = new("UIScale", {}, win)
+local header = new("TextLabel", {Text = "  AVATAR CREATOR  •  local", Size = UDim2.new(1,0,0,34), BackgroundColor3 = PANEL,
+	TextColor3 = WHITE, Font = Enum.Font.GothamBlack, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left,
+	Active = true}, win)
+local tabBar = scroller(win, UDim2.new(1,-12,0,34), true); tabBar.Position = UDim2.fromOffset(6,38); list(tabBar, true)
+local body = new("Frame", {Position = UDim2.fromOffset(6,96), BackgroundTransparency = 1}, win)
+local preview = round(new("ViewportFrame", {BackgroundColor3 = PANEL, Ambient = Color3.fromRGB(170,170,170),
+	LightColor = WHITE, Active = true, ZIndex = 3}, win))
+
+local function clampPos(o)
+	local vp, s = gui.AbsoluteSize, o.AbsoluteSize
+	local p = o.Position
+	o.Position = UDim2.fromOffset(math.clamp(p.X.Offset, 0, math.max(0, vp.X - s.X)),
+		math.clamp(p.Y.Offset, 0, math.max(0, vp.Y - s.Y)))
+end
+local function isPress(i) return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch end
+local dragging
+local function track(handle, fn, ended)
+	handle.InputBegan:Connect(function(i)
+		if isPress(i) then dragging = {input = i, start = i.Position, last = i.Position, fn = fn, ended = ended}; fn(i.Position, Vector3.zero, dragging) end
+	end)
+end
+on(UIS.InputChanged, function(i)
+	local d = dragging
+	if d and (i.UserInputType == Enum.UserInputType.MouseMovement or i == d.input) then
+		local delta = i.Position - d.last
+		d.last = i.Position
+		d.fn(i.Position, delta, d)
+	end
+end)
+on(UIS.InputEnded, function(i)
+	local d = dragging
+	if d and (i == d.input or i.UserInputType == Enum.UserInputType.MouseButton1) then
+		dragging = nil
+		if d.ended then d.ended(d) end
+	end
+end)
+
+track(header, function(_, delta)
+	win.Position = win.Position + UDim2.fromOffset(delta.X, delta.Y); clampPos(win)
+end)
+
+local editing
+local fab = round(new("TextButton", {Text = "AV", Size = UDim2.fromOffset(52,52), Position = UDim2.fromOffset(12,120),
+	BackgroundColor3 = BG, TextColor3 = WHITE, Font = Enum.Font.GothamBlack, TextSize = 16, AutoButtonColor = false}, gui), 26)
+glow(fab, 0)
+local function toggle()
+	if editing and editing() then return end
+	if win.Visible then
+		tween(winScale, {Scale = 0.85}); task.wait(0.16); win.Visible = false
+	else
+		win.Visible = true; winScale.Scale = 0.85; tween(winScale, {Scale = 1}); refreshPreview()
+	end
+end
+track(fab, function(pos, delta, d)
+	if (pos - d.start).Magnitude > 8 then d.moved = true end
+	if d.moved then fab.Position = fab.Position + UDim2.fromOffset(delta.X, delta.Y); clampPos(fab) end
+end, function(d) if not d.moved then toggle() end end)
+
+local toastLabel = round(new("TextLabel", {Size = UDim2.new(0,300,0,40), Position = UDim2.new(0.5,-150,0,-60),
+	BackgroundColor3 = PANEL, TextColor3 = WHITE, Font = Enum.Font.GothamMedium, TextSize = 12, TextWrapped = true, ZIndex = 20}, gui))
+glow(toastLabel, 0.2)
+local toastId = 0
+toast = function(msg, good)
+	toastId = toastId + 1
+	local id = toastId
+	toastLabel.Text = msg
+	toastLabel.BackgroundColor3 = good == false and Color3.fromRGB(80,14,24) or PANEL
+	tween(toastLabel, {Position = UDim2.new(0.5,-150,0,8)})
+	task.delay(3, function() if id == toastId then tween(toastLabel, {Position = UDim2.new(0.5,-150,0,-60)}) end end)
+end
+
+-- Executa uma ação sem travar a UI e sem sobrepor carregamentos
+local working = false
+local function run(fn)
+	if working then toast("Aguarde o carregamento atual."); return end
+	working = true
+	toast("Carregando…")
+	task.spawn(function()
+		local ran, ok, msg = pcall(fn)
+		working = false
+		if not ran then toast("Erro: " .. tostring(ok), false)
+		else toast(msg or (ok and "Pronto" or "Não foi possível."), ok) end
+	end)
+end
+
+---------------------------------------------------------------- 7 Prévia
+local yaw, cam = 0, new("Camera", {FieldOfView = 35}, preview)
+preview.CurrentCamera = cam
+local model, pending
+local function aim()
+	if model and model.PrimaryPart then
+		local p = model.PrimaryPart.CFrame
+		local look = (p * CFrame.Angles(0, yaw, 0)).LookVector
+		cam.CFrame = CFrame.lookAt(p.Position + look * 11 + Vector3.new(0,1,0), p.Position)
+	end
+end
+refreshPreview = function()
+	if pending then return end
+	pending = true
+	task.delay(0.15, function()
+		pending = false
+		local c = char()
+		if not alive or not c or not win.Visible then return end
+		preview:ClearAllChildren(); cam = new("Camera", {FieldOfView = 35}, preview); preview.CurrentCamera = cam
+		round(preview)
+		local world = new("WorldModel", {}, preview)
+		local was = c.Archivable
+		c.Archivable = true
+		model = c:Clone()
+		c.Archivable = was
+		for _, d in ipairs(model:GetDescendants()) do if d:IsA("LuaSourceContainer") then d:Destroy() end end
+		model.PrimaryPart = model:FindFirstChild("HumanoidRootPart")
+		if model.PrimaryPart then model.PrimaryPart.Anchored = true end
+		model.Parent = world
+		aim()
+	end)
+end
+track(preview, function(_, delta) yaw = yaw + delta.X * 0.015; aim() end)
+
+---------------------------------------------------------------- 8 Dados, skins e jogadores
+local Http = game:GetService("HttpService")
+local FILE, BACKUP = "LocalAvatarCreator.json", "LocalAvatarCreator.backup.json"
+local store = {favorites = {}, skins = {}}
+local canSave = writefile ~= nil and readfile ~= nil and isfile ~= nil
+local function readStore(file)
+	local ok, data = pcall(function() return isfile(file) and Http:JSONDecode(readfile(file)) end)
+	if ok and type(data) == "table" and type(data.skins) == "table" then return data end
+end
+local writable = canSave
+if canSave then
+	local data = readStore(FILE) or readStore(BACKUP)
+	if data then store = data; store.favorites = store.favorites or {}
+	elseif isfile(FILE) or isfile(BACKUP) then writable = false end -- nunca sobrescreve o que não leu
+end
+local function persist()
+	local ok = writable and pcall(function()
+		local text = Http:JSONEncode(store)
+		writefile(FILE, text)
+		assert(readfile(FILE) == text)
+		writefile(BACKUP, text)
+	end)
+	if not ok then toast("ATENÇÃO: não foi possível salvar no arquivo. Copie o backup na aba Skins.", false) end
+	return ok
+end
+
+local function pack(e)
+	return {p = {e.pos.X, e.pos.Y, e.pos.Z}, r = {e.rot.X, e.rot.Y, e.rot.Z}, s = {e.scale.X, e.scale.Y, e.scale.Z}}
+end
+local function unpackEdit(t)
+	return {pos = Vector3.new(unpack(t.p)), rot = Vector3.new(unpack(t.r)), scale = Vector3.new(unpack(t.s))}
+end
+
+local function hideOriginal(x)
+	removed[x] = x.Name
+	x.Parent = nil
+end
+local function restoreOriginal(x)
+	removed[x] = nil
+	pcall(function() x.Parent = char() end)
+end
+local function resetAvatar()
+	for key in pairs(ops) do removeOp(key) end
+	for x in pairs(removed) do restoreOriginal(x) end
+	edits = {}
+	reweldAll()
+	restoreColors()
+end
+local function strip()
+	for _, x in ipairs(char():GetChildren()) do
+		if x:IsA("Accessory") or x:IsA("Shirt") or x:IsA("Pants") or x:IsA("ShirtGraphic") then hideOriginal(x) end
+	end
+end
+
+local function snapshot(name, bare)
+	local skin = {name = name, bare = bare, items = {}, edits = {}, hidden = {}, colors = {}}
+	for _, op in pairs(ops) do table.insert(skin.items, {id = op.id, slot = op.slot, bundle = op.bundle}) end
+	for n, e in pairs(edits) do skin.edits[n] = pack(e) end
+	for _, n in pairs(removed) do table.insert(skin.hidden, n) end
+	for g, c in pairs(colors) do skin.colors[g] = c:ToHex() end
+	return skin
+end
+
+local bareSkin = false
+-- não pode esperar rede aqui: os itens já foram baixados por preload
+local function applyNow(skin, paced)
+	resetAvatar()
+	bareSkin = skin.bare
+	if skin.bare then strip() end
+	for _, n in ipairs(skin.keep or {}) do
+		for x, name in pairs(removed) do if name == n then restoreOriginal(x); break end end
+	end
+	for _, n in ipairs(skin.hidden) do
+		local x = char():FindFirstChild(n)
+		if x then hideOriginal(x) end
+	end
+	local failed = 0
+	for _, it in ipairs(skin.items) do
+		if assetCache[it.id] and infoCache[it.id] then
+			local ran, ok = pcall(equipAsset, it.id, it.slot, true, it.bundle)
+			if not ran or not ok then failed = failed + 1 end
+		else failed = failed + 1 end
+		if paced then task.wait() end -- um item por quadro evita travadas
+	end
+	for n, t in pairs(skin.edits) do edits[n] = unpackEdit(t) end
+	for _, op in pairs(ops) do
+		local t = op.acc and skin.byId and skin.byId[tostring(op.id)]
+		if t then edits[op.acc.Name] = unpackEdit(t) end
+	end
+	reweldAll()
+	for g, hex in pairs(skin.colors) do colors[g] = Color3.fromHex(hex); paint(g, colors[g]) end
+	refreshPreview()
+	return failed
+end
+
+local function applySkin(skin)
+	preload(skin.items, function(n, total) toast("Baixando " .. n .. "/" .. total) end)
+	if not char() or not hum() then return false, "Personagem indisponível." end
+	local failed = applyNow(skin, true)
+	return true, failed == 0 and "Skin aplicada" or ("Skin aplicada; " .. failed .. " item(ns) falharam")
+end
+
+local parts = {"Torso","LeftArm","RightArm","LeftLeg","RightLeg","Head","Face"}
+local clothes = {GraphicTShirt = "ShirtGraphic", Shirt = "Shirt", Pants = "Pants"}
+
+local function outfitFrom(d, name)
+	local skin = {name = name, bare = true, items = {}, edits = {}, byId = {}, hidden = {}, colors = {}}
+	local function add(id) if tonumber(id) and tonumber(id) > 0 then table.insert(skin.items, {id = tonumber(id)}) end end
+	for _, f in ipairs(parts) do add(d[f]) end
+	for f in pairs(clothes) do add(d[f]) end
+	for _, a in ipairs(d:GetAccessories(true)) do add(a.AssetId) end
+	for _, x in ipairs(d:GetChildren()) do
+		if x:IsA("AccessoryDescription") and not x.IsLayered then
+			skin.byId[tostring(x.AssetId)] = pack({pos = x.Position, rot = x.Rotation, scale = x.Scale})
+		end
+	end
+	for _, g in ipairs(groups) do skin.colors[g] = d[g .. "Color"]:ToHex() end
+	return skin
+end
+
+local function copyPlayer(username, userId)
+	local d
+	local player = userId and Players:GetPlayerByUserId(userId)
+	local h = player and player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+	if h then -- jogador do servidor: usa o que ele está vestindo aqui
+		local ok, applied = pcall(function() return h:GetAppliedDescription() end)
+		if ok then d = applied end
+	end
+	if not d then
+		if not userId then
+			username = username:gsub("[@%s]", "")
+			if username == "" then return false, "Digite o @ do jogador." end
+			local ok, uid = pcall(function() return Players:GetUserIdFromNameAsync(username) end)
+			if not ok then return false, "Jogador não encontrado (ou a conexão falhou)." end
+			userId = uid
+		end
+		local ok, result = pcall(function() return Players:GetHumanoidDescriptionFromUserIdAsync(userId) end)
+		if not ok then ok, result = pcall(function() return Players:GetHumanoidDescriptionFromUserId(userId) end) end
+		if not ok then return false, "Não foi possível ler o avatar. Tente de novo." end
+		d = result
+	end
+	return applySkin(outfitFrom(d, "@" .. (username or "")))
+end
+
+local function meshKey(h)
+	local m = h:FindFirstChildOfClass("SpecialMesh")
+	if m then return m.MeshId .. m.TextureId end
+	return h:IsA("MeshPart") and (h.MeshId .. h.TextureID) or h.Name
+end
+
+-- retrato COMPLETO do visual (inclui o que já era do seu avatar), independente do avatar padrão
+local function fullSnapshot(name)
+	local ok, d = pcall(function() return hum():GetAppliedDescription() end)
+	if not ok then return snapshot(name, bareSkin) end
+	local base = outfitFrom(d, name)
+	preload(base.items)
+	local skin = snapshot(name, true)
+	skin.keep, skin.byId = {}, {}
+	local items, used = {}, {}
+	if not bareSkin then
+		for _, f in ipairs(parts) do
+			local slot = f == "Face" and "face" or ("part:" .. f)
+			if d[f] > 0 and not ops[slot] then table.insert(items, {id = d[f]}) end
+		end
+		for f, class in pairs(clothes) do
+			if d[f] > 0 and not ops[class] and char():FindFirstChildOfClass(class) then table.insert(items, {id = d[f]}) end
+		end
+		local mine = {}
+		for _, op in pairs(ops) do if op.acc then mine[op.acc] = true end end
+		for _, a in ipairs(char():GetChildren()) do
+			local h = a:IsA("Accessory") and not mine[a] and a:FindFirstChild("Handle")
+			if h then
+				local found
+				for _, x in ipairs(d:GetAccessories(true)) do
+					local asset = not used[x.AssetId] and assetCache[x.AssetId]
+					local other = asset and asset:FindFirstChild("Handle", true)
+					if other and meshKey(other) == meshKey(h) then found = x.AssetId; break end
+				end
+				if found then
+					used[found] = true
+					table.insert(items, {id = found})
+					if edits[a.Name] then skin.byId[tostring(found)] = pack(edits[a.Name]) end
+				else table.insert(skin.keep, a.Name) end
+			end
+		end
+	end
+	for _, it in ipairs(skin.items) do table.insert(items, it) end
+	skin.items = items
+	for g, list in pairs(slots) do
+		local part = char():FindFirstChild(list[1]) or char():FindFirstChild(list[#list])
+		if part then skin.colors[g] = part.Color:ToHex() end
+	end
+	return skin
+end
+
+-- monta o boneco 3D de uma skin salva, sem mexer no seu personagem
+local pristine
+local function buildModel(skin)
+	preload(skin.items)
+	if not pristine then return end
+	local saved = {ops, edits, removed, colors, originalColors, bareSkin, refreshPreview}
+	local model = pristine:Clone()
+	ops, edits, removed, colors, originalColors = {}, {}, {}, {}, {}
+	refreshPreview = function() end
+	target = model
+	local ok = pcall(applyNow, skin, false)
+	target = nil
+	ops, edits, removed, colors, originalColors, bareSkin, refreshPreview = unpack(saved, 1, 7)
+	return ok and model or nil
+end
+
+-- guarda o visual atual para voltar igual quando o script for executado de novo
+local ready, pendingSave = false, false
+local rawRefresh = refreshPreview
+local function autosave()
+	if pendingSave or not ready or not alive or not writable then return end
+	pendingSave = true
+	task.delay(2, function()
+		pendingSave = false
+		if not ready or not alive then return end
+		store.current = snapshot("atual", bareSkin)
+		persist()
+	end)
+end
+refreshPreview = function() rawRefresh(); autosave() end
+
+---------------------------------------------------------------- 9 Menus
+local overlay
+local function closeModal() if overlay then overlay:Destroy(); overlay = nil end end
+local function modal(title)
+	closeModal()
+	overlay = new("TextButton", {Text = "", AutoButtonColor = false, Size = UDim2.fromScale(1,1),
+		BackgroundColor3 = Color3.new(), BackgroundTransparency = 0.35, ZIndex = 10}, win)
+	local box = round(new("Frame", {Size = UDim2.fromOffset(250,300), AnchorPoint = Vector2.new(0.5,0.5),
+		Position = UDim2.fromScale(0.5,0.5), BackgroundColor3 = PANEL, Active = true}, overlay), 12)
+	glow(box, 0.2)
+	local s = scroller(box, UDim2.new(1,-16,1,-16)); s.Position = UDim2.fromOffset(8,8); list(s)
+	new("TextLabel", {Size = UDim2.new(1,-6,0,36), BackgroundTransparency = 1, Text = title, TextColor3 = WHITE,
+		Font = Enum.Font.GothamBold, TextSize = 13, TextWrapped = true}, s)
+	return s
+end
+local function wide(parent, text, fn, color) return button(parent, text, UDim2.new(1,-6,0,32), fn, color) end
+local function confirm(question, yes)
+	local s = modal(question)
+	wide(s, "Sim", function() closeModal(); yes() end, RED)
+	wide(s, "Não", closeModal)
+end
+local function thumb(id, bundle)
+	return "rbxthumb://type=" .. (bundle and "BundleThumbnail" or "Asset") .. "&id=" .. id .. "&w=150&h=150"
+end
+local function picture(parent, image, size)
+	return new("ImageLabel", {Size = size, BackgroundTransparency = 1, Image = image, ScaleType = Enum.ScaleType.Fit}, parent)
+end
+
+local function equippedKeys(it)
+	local keys = {}
+	for key, op in pairs(ops) do
+		local match
+		if it.bundle then match = op.bundle == it.id and (not it.slot or op.slot == it.slot)
+		else match = op.id == it.id end
+		if match then table.insert(keys, key) end
+	end
+	return keys
+end
+local function favIndex(it)
+	for i, f in ipairs(store.favorites) do
+		if f.id == it.id and f.bundle == it.bundle and f.slot == it.slot then return i end
+	end
+end
+local function groupOf(it)
+	if it.bundle then
+		local d = getBundle(it.id)
+		local kind = d and tostring(d.BundleType) or ""
+		return kind:find("Head") and "Cabeças" or kind:find("Shoes") and "Roupas" or "Corpo"
+	end
+	local info = getInfo(it.id)
+	local t = info and info.AssetTypeId
+	if t == 41 then return "Cabelo" end
+	if clothing[t] or (t and t >= 64 and t <= 72) then return "Roupas" end
+	if t == 17 or t == 18 or t == 79 then return "Cabeças" end
+	if bodySlots[t] then return "Corpo" end
+	return "Acessórios"
+end
+
+local onFavorites = function() end
+openItem = function(it)
+	local list_ = modal("")
+	local box = list_.Parent
+	clear(box)
+	box.Size = UDim2.fromOffset(360, 200)
+	local frame = round(new("Frame", {Size = UDim2.fromOffset(140,140), Position = UDim2.fromOffset(12,12), BackgroundColor3 = CARD}, box), 10)
+	picture(frame, thumb(it.id, it.bundle), UDim2.fromScale(1,1))
+	local function label(text, y, h, size_, color, font)
+		new("TextLabel", {Text = text, Position = UDim2.fromOffset(164,y), Size = UDim2.new(1,-200,0,h), BackgroundTransparency = 1,
+			TextColor3 = color, Font = font, TextSize = size_, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top, TextTruncate = Enum.TextTruncate.AtEnd}, box)
+	end
+	label(it.name, 14, 40, 14, WHITE, Enum.Font.GothamBold)
+	label((it.bundle and "Pacote • ID " or "Item • ID ") .. it.id, 58, 16, 11, GREY, Enum.Font.Gotham)
+	local function at(text, x, y, w, fn, color)
+		local b = button(box, text, UDim2.fromOffset(w,34), fn, color); b.Position = UDim2.fromOffset(x,y); return b
+	end
+	at("✕", 320, 8, 30, closeModal)
+	local keys = equippedKeys(it)
+	at(#keys > 0 and "Desequipar" or "Equipar", 12, 160, 336, function()
+		closeModal()
+		if #keys > 0 then
+			for _, k in ipairs(keys) do removeOp(k) end
+			openItem(it)
+		else
+			run(function()
+				local ok, msg
+				if it.bundle then ok, msg = equipBundle(it.id, it.slot) else ok, msg = equipAsset(it.id) end
+				if ok then openItem(it) end
+				return ok, msg
+			end)
+		end
+	end, #keys > 0 and CARD or RED)
+	at(favIndex(it) and "★ Favorito" or "☆ Favoritar", 164, 80, 184, function()
+		local i = favIndex(it)
+		if i then table.remove(store.favorites, i)
+		else
+			local f = {id = it.id, name = it.name, bundle = it.bundle, slot = it.slot, group = groupOf(it)}
+			if favIndex(it) then return end
+			table.insert(store.favorites, f)
+		end
+		persist(); onFavorites(); openItem(it)
+	end)
+	at("⧉ Copiar ID", 164, 118, 184, function()
+		local clip = setclipboard or toclipboard
+		if clip and pcall(clip, tostring(it.id)) then toast("ID copiado: " .. it.id, true)
+		else toast("Seu executor não copia. ID: " .. it.id) end
+	end)
+end
+
+---------------------------------------------------------------- 10 Catálogo
+local cache = {}
+local A, B = Enum.AvatarAssetType, Enum.BundleType
+local function cat(label, assets, bundles, keyword, slot) return {label=label, assets=assets, bundles=bundles, keyword=keyword, slot=slot} end
+
+local function search(query, cf)
+	local key = cf.label .. "|" .. query
+	if cache[key] then return cache[key] end
+	local p = CatalogSearchParams.new()
+	p.SearchKeyword = (cf.keyword and (cf.keyword .. " ") or "") .. query
+	p.IncludeOffSale = true
+	if cf.assets then p.AssetTypes = cf.assets end
+	if cf.bundles then p.BundleTypes = cf.bundles end
+	local ok, pages = pcall(function() return AES:SearchCatalogAsync(p) end)
+	if not ok then ok, pages = pcall(function() return AES:SearchCatalog(p) end) end
+	if not ok then return nil, tostring(pages) end
+	cache[key] = {pages = pages, items = {}}
+	for _, it in ipairs(pages:GetCurrentPage()) do table.insert(cache[key].items, it) end
+	return cache[key]
+end
+
+local function browser(parent, categories)
+	local top = new("Frame", {Size = UDim2.new(1,0,0,30), BackgroundTransparency = 1}, parent)
+	local q = textbox(top, "Nome ou ID…", UDim2.new(1,-75,1,0))
+	local go = button(top, "Buscar", UDim2.new(0,70,1,0), nil, RED); go.Position = UDim2.new(1,-70,0,0)
+	local chips = scroller(parent, UDim2.new(1,0,0,30), true); chips.Position = UDim2.fromOffset(0,34); list(chips, true)
+	local status = new("TextLabel", {Size = UDim2.new(1,0,0,16), Position = UDim2.fromOffset(0,66), BackgroundTransparency = 1,
+		TextColor3 = GREY, Font = Enum.Font.Gotham, TextSize = 11, Text = ""}, parent)
+	local grid = scroller(parent, UDim2.new(1,0,1,-84)); grid.Position = UDim2.fromOffset(0,84)
+	new("UIGridLayout", {CellSize = UDim2.fromOffset(88,116), CellPadding = UDim2.fromOffset(6,6), SortOrder = Enum.SortOrder.LayoutOrder}, grid)
+	local current, data, token, loadingMore = categories[1], nil, 0, false
+
+	local function card(it)
+		local bundle = tostring(it.ItemType):find("Bundle") ~= nil
+		local b = button(grid, "", UDim2.new(), function()
+			openItem({id = it.Id, name = it.Name, bundle = bundle, slot = current.slot})
+		end)
+		new("ImageLabel", {Size = UDim2.fromOffset(80,80), Position = UDim2.fromOffset(4,2), BackgroundTransparency = 1,
+			Image = "rbxthumb://type=" .. (bundle and "BundleThumbnail" or "Asset") .. "&id=" .. it.Id .. "&w=150&h=150"}, b)
+		new("TextLabel", {Size = UDim2.new(1,-6,0,32), Position = UDim2.fromOffset(3,82), BackgroundTransparency = 1,
+			Text = it.Name .. "\n" .. it.Id, TextColor3 = WHITE, Font = Enum.Font.Gotham, TextSize = 9,
+			TextTruncate = Enum.TextTruncate.AtEnd, TextWrapped = true}, b)
+	end
+
+	local function load()
+		token = token + 1
+		local mine, text = token, q.Text
+		clear(grid); grid.CanvasPosition = Vector2.zero
+		status.Text = "⏳ Carregando…"
+		task.spawn(function()
+			local id = tonumber(text)
+			local result, err
+			if id then
+				local ok, info = pcall(function() return MPS:GetProductInfo(id) end)
+				result = {items = ok and {{Id = id, Name = info.Name, ItemType = "Asset"}} or {}}
+			else
+				result, err = search(text, current)
+			end
+			if mine ~= token or not alive then return end
+			data = result
+			if not result then status.Text = "Falha na busca: " .. err; return end
+			for _, it in ipairs(result.items) do card(it) end
+			status.Text = #result.items == 0 and "Sem resultados." or "Toque para ver opções"
+		end)
+	end
+
+	on(grid:GetPropertyChangedSignal("CanvasPosition"), function()
+		local d = data
+		if loadingMore or not d or not d.pages or d.pages.IsFinished then return end
+		if grid.CanvasPosition.Y < grid.AbsoluteCanvasSize.Y - grid.AbsoluteWindowSize.Y - 40 then return end
+		loadingMore = true
+		local mine = token
+		status.Text = "⏳ Mais itens…"
+		task.spawn(function()
+			local ok = pcall(function() d.pages:AdvanceToNextPageAsync() end)
+			if ok then
+				for _, it in ipairs(d.pages:GetCurrentPage()) do
+					table.insert(d.items, it)
+					if mine == token then card(it) end
+				end
+			end
+			status.Text = ok and "Toque para ver opções" or "Limite de requisições; tente em instantes."
+			task.wait(1)
+			loadingMore = false
+		end)
+	end)
+
+	for _, cf in ipairs(categories) do
+		button(chips, cf.label, UDim2.fromOffset(86,26), function() current = cf; load() end)
+	end
+	go.Activated:Connect(load)
+	q.FocusLost:Connect(function(enter) if enter then load() end end)
+	return load
+end
+
+---------------------------------------------------------------- 11 Editor 3D
+local session
+local bar = new("Frame", {Size = UDim2.fromOffset(280,150), AnchorPoint = Vector2.new(0.5,1),
+	Position = UDim2.new(0.5,0,1,-10), BackgroundTransparency = 1, Visible = false}, gui)
+local function neutral() return {pos = Vector3.zero, rot = Vector3.zero, scale = Vector3.one} end
+local function copyEdit(e) return {pos = e.pos, rot = e.rot, scale = e.scale} end
+local move = new("Handles", {Color3 = Color3.fromRGB(0,130,255), Style = Enum.HandlesStyle.Movement, Visible = false}, gui)
+local size = new("Handles", {Color3 = Color3.fromRGB(0,200,120), Style = Enum.HandlesStyle.Resize, Visible = false}, gui)
+local spin = new("ArcHandles", {Visible = false}, gui)
+local steps, stepIndex, uniform = {0.001, 0.05, 0.25}, 1, true
+
+local function setMode(mode)
+	for name, g in pairs({move = move, size = size, spin = spin}) do
+		g.Visible = name == mode
+		g.Adornee = name == mode and session and session.acc:FindFirstChild("Handle") or nil
+	end
+end
+local function finish(apply)
+	if not session then return end
+	local acc = session.acc
+	if apply then edits[acc.Name] = copyEdit(session.draft)
+	elseif acc.Parent then applyEdit(acc) end
+	setMode(nil)
+	session, bar.Visible, win.Visible = nil, false, true
+	refreshPreview()
+end
+local function snap(v) local st = steps[stepIndex]; return math.floor(v / st + 0.5) * st end
+local function update(d) if session and session.acc.Parent then session.draft = d; applyEdit(session.acc, d) end end
+
+-- guarda a posição inicial de cada arrasto
+local start
+local function begin()
+	if not session then return end
+	local b = getBase(session.acc)
+	start = {d = copyEdit(session.draft), cf = b.h.CFrame, size = b.h.Size,
+		frame = b.weld.Part1.CFrame * b.weld.C1 * CFrame.new(session.draft.pos):Inverse(), c0 = b.weld.C0}
+	local r = session.draft.rot
+	start.offset = CFrame.new(session.draft.pos) * CFrame.Angles(math.rad(r.X), math.rad(r.Y), math.rad(r.Z))
+	start.frame = b.weld.Part1.CFrame * b.weld.C1 * start.offset:Inverse()
+end
+for _, g in ipairs({move, size, spin}) do on(g.MouseButton1Down, begin) end
+on(move.MouseDrag, function(face, distance)
+	if not start then return end
+	local world = start.cf:VectorToWorldSpace(Vector3.FromNormalId(face))
+	local d = copyEdit(start.d)
+	d.pos = d.pos + start.frame:VectorToObjectSpace(world) * snap(distance)
+	update(d)
+end)
+on(spin.MouseDrag, function(axis, angle)
+	if not start then return end
+	local turn = CFrame.fromAxisAngle(Vector3.FromAxis(axis), angle)
+	local m = start.offset * start.c0:Inverse() * turn * start.c0
+	local x, y, z = m:ToEulerAnglesXYZ()
+	local d = copyEdit(start.d)
+	d.pos, d.rot = m.Position, Vector3.new(math.deg(x), math.deg(y), math.deg(z))
+	update(d)
+end)
+on(size.MouseDrag, function(face, distance)
+	if not start then return end
+	local n = Vector3.FromNormalId(face)
+	local axis = Vector3.new(math.abs(n.X), math.abs(n.Y), math.abs(n.Z))
+	local factor = math.max(0.1, 1 + snap(distance) / math.max(0.05, start.size:Dot(axis)))
+	local d = copyEdit(start.d)
+	d.scale = uniform and d.scale * factor or d.scale * (Vector3.one + axis * (factor - 1))
+	update(d)
+end)
+
+local function barButton(text, x, y, w, h, fn, color)
+	local b = button(bar, text, UDim2.fromOffset(w,h), fn, color)
+	b.Position = UDim2.fromOffset(x,y)
+	return b
+end
+barButton("Cancelar", 30, 0, 100, 30, function() finish(false) end, RED)
+barButton("Aplicar", 150, 0, 100, 30, function() finish(true) end, Color3.fromRGB(30,150,75))
+barButton("↻\nGirar", 30, 38, 66, 56, function() setMode("spin") end)
+barButton("✥\nMover", 107, 38, 66, 56, function() setMode("move") end)
+barButton("⤢\nTamanho", 184, 38, 66, 56, function() setMode("size") end)
+barButton("Restaurar", 0, 102, 90, 30, function() update(neutral()) end)
+local stepB, axisB
+stepB = barButton("0.001 studs", 95, 102, 90, 30, function()
+	stepIndex = stepIndex % #steps + 1
+	stepB.Text = steps[stepIndex] .. " studs"
+end)
+axisB = barButton("Escala: igual", 190, 102, 90, 30, function()
+	uniform = not uniform
+	axisB.Text = uniform and "Escala: igual" or "Escala: por eixo"
+end)
+
+local function startEdit(acc)
+	if not getBase(acc) then toast("Acessório sem ponto de fixação.", false); return end
+	session = {acc = acc, draft = copyEdit(edits[acc.Name] or neutral())}
+	closeModal()
+	win.Visible, bar.Visible = false, true
+	setMode("move")
+end
+
+-- miniatura 3D do próprio objeto (serve também para itens originais, sem ID)
+local function accPicture(parent, acc, box)
+	local v = new("ViewportFrame", {Size = box, BackgroundTransparency = 1, Ambient = Color3.fromRGB(180,180,180)}, parent)
+	local h = acc:FindFirstChild("Handle")
+	if not h then return v end
+	local was = h.Archivable
+	h.Archivable = true
+	local c = h:Clone()
+	h.Archivable = was
+	for _, x in ipairs(c:GetChildren()) do if x:IsA("JointInstance") or x:IsA("Constraint") then x:Destroy() end end
+	c.Anchored, c.CFrame, c.Parent = true, CFrame.new(), v
+	local cam = new("Camera", {FieldOfView = 30}, v)
+	local d = math.max(c.Size.Magnitude, 1) * 1.9
+	cam.CFrame = CFrame.lookAt(Vector3.new(d * 0.4, d * 0.25, -d), Vector3.zero)
+	v.CurrentCamera = cam
+	return v
+end
+
+editing = function()
+	if session then finish(false); return true end
+end
+
+---------------------------------------------------------------- 12 Abas
+local tabs, current = {}, nil
+local function addTab(name, build)
+	local page = new("Frame", {Size = UDim2.fromScale(1,1), BackgroundTransparency = 1, Visible = false}, body)
+	local t = {page = page}
+	function t.select()
+		if current then current.page.Visible = false; tween(current.button, {TextColor3 = WHITE}) end
+		current = t
+		page.Visible = true; page.Position = UDim2.fromOffset(20,0); tween(page, {Position = UDim2.new()})
+		tween(t.button, {TextColor3 = RED})
+		if not t.built then t.built = true; t.load = build(page); if t.load then t.load() end
+		elseif t.refresh then t.load() end
+	end
+	t.button = button(tabBar, name, UDim2.fromOffset(82,30), t.select)
+	tabs[name] = t
+	return t
+end
+
+addTab("Roupas", function(page)
+	local two = new("Frame", {Size = UDim2.new(1,0,1,-32), Position = UDim2.fromOffset(0,32), BackgroundTransparency = 1}, page)
+	local three = two:Clone(); three.Visible = false; three.Parent = page
+	local load2 = browser(two, {cat("Camisetas", {A.TShirt}), cat("Camisas", {A.Shirt}), cat("Calças", {A.Pants})})
+	local load3 = browser(three, {cat("Camisas 3D", {A.ShirtAccessory}), cat("Calças 3D", {A.PantsAccessory}),
+		cat("Camisetas 3D", {A.TShirtAccessory}), cat("Jaquetas", {A.JacketAccessory}), cat("Suéteres", {A.SweaterAccessory}),
+		cat("Shorts", {A.ShortsAccessory}), cat("Saias", {A.DressSkirtAccessory}), cat("Sapatos", nil, {B.Shoes})})
+	local loaded3 = false
+	button(page, "2D clássicas", UDim2.new(0.5,-3,0,28), function() two.Visible, three.Visible = true, false end)
+	local b3 = button(page, "3D em camadas", UDim2.new(0.5,-3,0,28), function()
+		two.Visible, three.Visible = false, true
+		if not loaded3 then loaded3 = true; load3() end
+	end)
+	b3.Position = UDim2.new(0.5,3,0,0)
+	return load2
+end)
+
+addTab("Acessórios", function(page)
+	return browser(page, {cat("Cabelos", {A.HairAccessory}), cat("Chapéus", {A.Hat}), cat("Rosto", {A.FaceAccessory}),
+		cat("Óculos", {A.FaceAccessory}, nil, "glasses"), cat("Pescoço", {A.NeckAccessory}), cat("Ombro", {A.ShoulderAccessory}),
+		cat("Costas", {A.BackAccessory}), cat("Cintura", {A.WaistAccessory}), cat("Frente", {A.FrontAccessory})})
+end)
+
+local function cardGrid(parent, y)
+	local g = scroller(parent, UDim2.new(1,0,1,-y)); g.Position = UDim2.fromOffset(0,y)
+	new("UIGridLayout", {CellSize = UDim2.fromOffset(92,118), CellPadding = UDim2.fromOffset(6,6), SortOrder = Enum.SortOrder.LayoutOrder}, g)
+	return g
+end
+local function namedCard(grid, name, fn)
+	local b = button(grid, "", UDim2.new(), fn)
+	new("TextLabel", {Size = UDim2.new(1,-6,0,34), Position = UDim2.fromOffset(3,82), BackgroundTransparency = 1, Text = name,
+		TextColor3 = WHITE, Font = Enum.Font.Gotham, TextSize = 10, TextWrapped = true, TextTruncate = Enum.TextTruncate.AtEnd}, b)
+	return b
+end
+
+local editor = addTab("Editor", function(page)
+	local reset = button(page, "Voltar à minha skin padrão", UDim2.new(1,0,0,30))
+	local grid = cardGrid(page, 36)
+	local render
+	local function menu(name, draw, acc, key)
+		local s = modal(name)
+		draw(s, UDim2.new(1,-6,0,100))
+		local handle = acc and acc:FindFirstChild("Handle")
+		if handle and acc.Parent and not handle:FindFirstChildOfClass("WrapLayer") then
+			wide(s, "Editar (mover / girar / tamanho)", function() startEdit(acc) end, RED)
+		end
+		local off = acc and removed[acc]
+		wide(s, off and "Equipar" or "Desequipar", function()
+			if key then removeOp(key)
+			elseif off then restoreOriginal(acc)
+			else hideOriginal(acc) end
+			closeModal(); refreshPreview(); render()
+		end)
+		wide(s, "Fechar", closeModal)
+	end
+	local function add(name, draw, acc, key, off)
+		local b = namedCard(grid, (off and "[fora] " or "") .. name, function() menu(name, draw, acc, key) end)
+		local holder = new("Frame", {Size = UDim2.fromOffset(84,80), Position = UDim2.fromOffset(4,2), BackgroundTransparency = 1}, b)
+		draw(holder, UDim2.fromScale(1,1)).Active = false
+	end
+	local function accDraw(acc) return function(parent, box) return accPicture(parent, acc, box) end end
+	render = function()
+		closeModal(); clear(grid)
+		local c = char()
+		if not c then return end
+		local seen = {}
+		for key, op in pairs(ops) do
+			if op.acc then
+				seen[op.acc] = true
+				add(op.name, accDraw(op.acc), op.acc, key)
+			else
+				add(op.name, function(parent, box) return picture(parent, thumb(op.id), box) end, nil, key)
+			end
+		end
+		for _, a in ipairs(c:GetChildren()) do
+			if a:IsA("Accessory") and not seen[a] then add(a.Name, accDraw(a), a) end
+		end
+		local function cloth(x)
+			local image = x:IsA("Shirt") and x.ShirtTemplate or x:IsA("Pants") and x.PantsTemplate or x.Graphic
+			return function(parent, box) return picture(parent, image, box) end
+		end
+		local labels = {Shirt = "Camisa", Pants = "Calça", ShirtGraphic = "Camiseta"}
+		for class, text in pairs(labels) do
+			local x = not ops[class] and c:FindFirstChildOfClass(class)
+			if x then add(text .. " do avatar", cloth(x), x) end
+		end
+		for x, name in pairs(removed) do
+			if x:IsA("Accessory") then add(name, accDraw(x), x, nil, true)
+			elseif labels[x.ClassName] then add(labels[x.ClassName], cloth(x), x, nil, true) end
+		end
+	end
+	reset.Activated:Connect(function() confirm("Voltar à skin padrão?", function() bareSkin = false; resetAvatar(); render() end) end)
+	return render
+end)
+editor.refresh = true
+
+local favorites = addTab("Favoritos", function(page)
+	local chips = scroller(page, UDim2.new(1,0,0,30), true); list(chips, true)
+	local grid = cardGrid(page, 36)
+	local filter = "Todos"
+	local function render()
+		clear(grid)
+		for _, f in ipairs(store.favorites) do
+			if filter == "Todos" or f.group == filter then
+				local b = namedCard(grid, f.name, function() openItem(f) end)
+				picture(b, thumb(f.id, f.bundle), UDim2.fromOffset(84,80)).Position = UDim2.fromOffset(4,2)
+			end
+		end
+	end
+	for _, name in ipairs({"Todos","Cabelo","Acessórios","Roupas","Corpo","Cabeças"}) do
+		button(chips, name, UDim2.fromOffset(82,26), function() filter = name; render() end)
+	end
+	onFavorites = render
+	return render
+end)
+favorites.refresh = true
+
+local previews, queue, building = {}, {}, false
+local function showModel(v, model)
+	local world = new("WorldModel", {}, v)
+	local clone = model:Clone()
+	local root = clone:FindFirstChild("HumanoidRootPart")
+	if not root then return end
+	root.Anchored = true
+	clone.Parent = world
+	local cam = new("Camera", {FieldOfView = 35}, v)
+	cam.CFrame = CFrame.lookAt(root.Position + root.CFrame.LookVector * 11, root.Position)
+	v.CurrentCamera = cam
+end
+local function skinPicture(parent, skin, box)
+	local v = new("ViewportFrame", {Size = box, BackgroundTransparency = 1, Ambient = Color3.fromRGB(180,180,180)}, parent)
+	if previews[skin] then showModel(v, previews[skin]); return v end
+	local wait_ = new("TextLabel", {Size = UDim2.fromScale(1,1), BackgroundTransparency = 1, Text = "⏳",
+		TextColor3 = GREY, TextSize = 20, Font = Enum.Font.Gotham}, v)
+	table.insert(queue, {skin = skin, view = v, label = wait_})
+	if building then return v end
+	building = true
+	task.spawn(function() -- uma prévia por vez, para não pesar
+		while alive and #queue > 0 do
+			local job = table.remove(queue, 1)
+			if job.view.Parent then
+				previews[job.skin] = previews[job.skin] or buildModel(job.skin)
+				if previews[job.skin] and job.view.Parent then job.label:Destroy(); showModel(job.view, previews[job.skin]) end
+				task.wait(0.05)
+			end
+		end
+		building = false
+	end)
+	return v
+end
+local function saveSkin(name)
+	run(function()
+		local skin = fullSnapshot(name ~= "" and name or ("Skin " .. (#store.skins + 1)))
+		table.insert(store.skins, skin)
+		local ok = persist()
+		if tabs["Skins"].built and current == tabs["Skins"] then tabs["Skins"].load() end
+		return ok, ok and ("Skin salva: " .. skin.name) or "Salva só nesta sessão. Copie o backup."
+	end)
+end
+
+local skins = addTab("Skins", function(page)
+	local nameBox = textbox(page, "Nome da skin", UDim2.new(1,-115,0,30))
+	local save = button(page, "Salvar atual", UDim2.new(0,110,0,30), nil, RED); save.Position = UDim2.new(1,-110,0,0)
+	local tools = new("Frame", {Size = UDim2.new(1,0,0,28), Position = UDim2.fromOffset(0,34), BackgroundTransparency = 1}, page)
+	list(tools, true)
+	local grid = cardGrid(page, 68)
+	local render, menu
+	local equipped
+	button(tools, "Skin padrão", UDim2.new(0.333,-4,1,0), function() equipped, bareSkin = nil, false; resetAvatar(); toast("Skin padrão restaurada", true) end)
+	button(tools, "Copiar backup", UDim2.new(0.333,-4,1,0), function()
+		local clip = setclipboard or toclipboard
+		if clip and pcall(clip, Http:JSONEncode(store)) then toast("Backup copiado. Guarde num bloco de notas.", true)
+		else toast("Seu executor não permite copiar.", false) end
+	end)
+	button(tools, "Importar", UDim2.new(0.333,-4,1,0), function()
+		local s = modal("Cole o backup abaixo")
+		local input = textbox(s, "backup", UDim2.new(1,-6,0,32))
+		wide(s, "Importar skins", function()
+			local ok, data = pcall(function() return Http:JSONDecode(input.Text) end)
+			if not ok or type(data) ~= "table" or type(data.skins) ~= "table" then toast("Backup inválido ou cortado.", false); return end
+			for _, skin in ipairs(data.skins) do table.insert(store.skins, skin) end
+			persist(); closeModal(); render()
+		end, RED)
+		wide(s, "Fechar", closeModal)
+	end)
+	menu = function(i)
+		local skin = store.skins[i]
+		local s = modal(skin.name)
+		skinPicture(s, skin, UDim2.new(1,-6,0,130))
+		wide(s, equipped == skin and "Desequipar" or "Equipar", function()
+			closeModal()
+			if equipped == skin then equipped, bareSkin = nil, false; resetAvatar()
+			else
+				run(function()
+					local ok, msg = applySkin(skin)
+					if ok then equipped = skin end
+					return ok, msg
+				end)
+			end
+		end, RED)
+		local rename = textbox(s, "Novo nome", UDim2.new(1,-6,0,30))
+		wide(s, "Renomear", function()
+			if rename.Text ~= "" then skin.name = rename.Text; persist(); render(); menu(i) end
+		end)
+		wide(s, "Excluir", function()
+			confirm("Você deseja realmente excluir essa skin?", function()
+				previews[skin] = nil; table.remove(store.skins, i); persist(); render()
+			end)
+		end)
+		wide(s, "Fechar", closeModal)
+	end
+	render = function()
+		clear(grid); queue = {}
+		for i, skin in ipairs(store.skins) do
+			local b = namedCard(grid, skin.name, function() menu(i) end)
+			local v = skinPicture(b, skin, UDim2.fromOffset(84,80))
+			v.Position, v.Active = UDim2.fromOffset(4,2), false
+		end
+	end
+	save.Activated:Connect(function() saveSkin(nameBox.Text); nameBox.Text = "" end)
+	return render
+end)
+skins.refresh = true
+
+local players = addTab("Jogadores", function(page)
+	local s = scroller(page, UDim2.new(1,0,1,-36)); list(s, false, 8)
+	new("TextLabel", {Size = UDim2.new(1,-6,0,48), BackgroundTransparency = 1, TextColor3 = GREY, Font = Enum.Font.Gotham,
+		TextSize = 12, TextWrapped = true, Text = "Escreva o @ de qualquer conta (não precisa estar no servidor). Só você vê. Em rig diferente, os itens podem bugar."}, s)
+	local box = textbox(s, "@usuario", UDim2.new(1,-6,0,32))
+	local copied
+	wide(s, "Copiar skin", function()
+		local name = box.Text
+		run(function()
+			local ok, msg = copyPlayer(name)
+			if ok then copied = name:gsub("[@%s]", "") end
+			return ok, msg
+		end)
+	end, RED)
+	wide(s, "Salvar esta skin", function()
+		if not copied then toast("Copie uma skin primeiro.", false); return end
+		saveSkin(copied)
+	end)
+
+	local sheet = round(new("Frame", {AnchorPoint = Vector2.new(0,1), Position = UDim2.fromScale(0,1),
+		Size = UDim2.new(1,0,0,30), BackgroundColor3 = PANEL, ClipsDescendants = true, Active = true}, page))
+	local rows = scroller(sheet, UDim2.new(1,-8,1,-36)); rows.Position = UDim2.fromOffset(4,34); list(rows)
+	local open, head = false, nil
+	local function render()
+		clear(rows)
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LP then
+				local row = button(rows, "", UDim2.new(1,-6,0,46), function()
+					confirm("Deseja realmente equipar a skin de " .. plr.DisplayName .. "?", function()
+						run(function()
+							local ok, msg = copyPlayer(plr.Name, plr.UserId)
+							if ok then copied = plr.Name end
+							return ok, msg
+						end)
+					end)
+				end)
+				picture(row, "rbxthumb://type=AvatarHeadShot&id=" .. plr.UserId .. "&w=150&h=150", UDim2.fromOffset(40,40)).Position = UDim2.fromOffset(3,3)
+				new("TextLabel", {Position = UDim2.fromOffset(50,0), Size = UDim2.new(1,-54,1,0), BackgroundTransparency = 1,
+					Text = plr.DisplayName .. "\n@" .. plr.Name, TextColor3 = WHITE, Font = Enum.Font.GothamMedium, TextSize = 12,
+					TextXAlignment = Enum.TextXAlignment.Left}, row)
+			end
+		end
+	end
+	head = button(sheet, "▲ Jogadores deste servidor", UDim2.new(1,0,0,30), function()
+		open = not open
+		head.Text = (open and "▼" or "▲") .. " Jogadores deste servidor"
+		if open then render() end
+		tween(sheet, {Size = open and UDim2.new(1,0,1,0) or UDim2.new(1,0,0,30)})
+	end)
+	on(Players.PlayerAdded, function() if open then render() end end)
+	on(Players.PlayerRemoving, function() task.defer(function() if open then render() end end) end)
+end)
+
+addTab("Corpo", function(page)
+	return browser(page, {cat("Completo", nil, {B.BodyParts}), cat("Cabeça", nil, {B.BodyParts}, nil, "Head"),
+		cat("Torso", nil, {B.BodyParts}, nil, "Torso"), cat("Braço E", nil, {B.BodyParts}, nil, "LeftArm"),
+		cat("Braço D", nil, {B.BodyParts}, nil, "RightArm"), cat("Perna E", nil, {B.BodyParts}, nil, "LeftLeg"),
+		cat("Perna D", nil, {B.BodyParts}, nil, "RightLeg")})
+end)
+
+addTab("Cabeças", function(page)
+	return browser(page, {cat("Dinâmicas", nil, {B.DynamicHead}, nil, "Head"), cat("Clássicas", {A.Head}),
+		cat("Rostos", {A.Face})})
+end)
+
+addTab("Cores", function(page)
+	local s = scroller(page, UDim2.fromScale(1,1)); list(s, false, 6)
+	local color = Color3.fromRGB(234,184,146)
+	local function row(h) local f = new("Frame", {Size = UDim2.new(1,-6,0,h), BackgroundTransparency = 1}, s); return f end
+	local sample = round(new("Frame", {Size = UDim2.new(1,-6,0,24), BackgroundColor3 = color}, s))
+	local pal = row(72); new("UIGridLayout", {CellSize = UDim2.fromOffset(32,32), CellPadding = UDim2.fromOffset(5,5)}, pal)
+	local inputs = row(30); list(inputs, true)
+	local r, g, b = textbox(inputs, "R", UDim2.fromOffset(50,30)), textbox(inputs, "G", UDim2.fromOffset(50,30)), textbox(inputs, "B", UDim2.fromOffset(50,30))
+	local hex = textbox(inputs, "#HEX", UDim2.fromOffset(86,30))
+	local function set(c)
+		color = c; sample.BackgroundColor3 = c
+		r.Text, g.Text, b.Text = tostring(math.round(c.R*255)), tostring(math.round(c.G*255)), tostring(math.round(c.B*255))
+		hex.Text = "#" .. c:ToHex():upper()
+	end
+	for _, box in ipairs({r, g, b}) do
+		box.FocusLost:Connect(function()
+			local function n(x) return math.clamp(tonumber(x.Text) or 0, 0, 255) end
+			set(Color3.fromRGB(n(r), n(g), n(b)))
+		end)
+	end
+	hex.FocusLost:Connect(function()
+		local h = hex.Text:gsub("#", "")
+		if #h == 6 and h:match("^%x+$") then set(Color3.fromHex(h)) else toast("HEX inválido", false) end
+	end)
+	for _, h in ipairs({"FFE0BD","EAB892","C68642","8D5524","4A2C17","FFFFFF","A0A0A0","111111","E12337","FF8A00",
+		"FFD60A","34C759","00C7BE","0A84FF","7D3CFF","FF5CA8"}) do
+		button(pal, "", UDim2.new(), function() set(Color3.fromHex(h)) end, Color3.fromHex(h))
+	end
+	local names = {"Cabeça","Torso","Braço E","Braço D","Perna E","Perna D"}
+	local parts = row(66); new("UIGridLayout", {CellSize = UDim2.new(0.333,-4,0,30), CellPadding = UDim2.fromOffset(5,5)}, parts)
+	for i, grp in ipairs(groups) do
+		button(parts, names[i], UDim2.new(), function() colors[grp] = color; paint(grp, color); refreshPreview() end)
+	end
+	button(s, "Aplicar em todas", UDim2.new(1,-6,0,30), function()
+		for _, grp in ipairs(groups) do colors[grp] = color; paint(grp, color) end
+		refreshPreview()
+	end, RED)
+	button(s, "Restaurar cores", UDim2.new(1,-6,0,30), restoreColors)
+	set(color)
+end)
+
+---------------------------------------------------------------- 13 Layout e respawn
+local showPreview = false
+local eye = button(header, "👁", UDim2.fromOffset(34,26), nil, CARD)
+local close = button(header, "✕", UDim2.fromOffset(34,26), toggle, RED)
+local function layout()
+	local vp = gui.AbsoluteSize
+	local w, h = math.min(680, vp.X - 12), math.min(440, vp.Y - 12)
+	win.Size = UDim2.fromOffset(w, h)
+	local wide = w >= 540
+	local pw = wide and 180 or 0
+	body.Size = UDim2.new(1, -12 - (wide and pw + 6 or 0), 1, -102)
+	preview.Visible = wide or showPreview
+	preview.Size = UDim2.new(0, wide and pw or math.floor(w * 0.6), 1, -102)
+	preview.Position = UDim2.new(1, -(wide and pw or math.floor(w * 0.6)) - 6, 0, 96)
+	eye.Visible = not wide
+	close.Position = UDim2.new(1,-38,0,4); eye.Position = UDim2.new(1,-76,0,4)
+	task.defer(function() clampPos(win); clampPos(fab) end)
+end
+eye.Activated:Connect(function() showPreview = not showPreview; layout(); refreshPreview() end)
+on(gui:GetPropertyChangedSignal("AbsoluteSize"), layout)
+win.Position = UDim2.fromOffset(70, 20)
+layout()
+
+on(LP.CharacterRemoving, function()
+	preview:ClearAllChildren(); model = nil
+end)
+on(LP.CharacterAdded, function(c)
+	local saved = ops
+	ops, originalColors = {}, {}
+	local hidden = removed
+	removed = {}
+	finish(false)
+	win.Visible = false
+	ready = false
+	if not c:WaitForChild("Humanoid", 10) then return end
+	if not LP:HasAppearanceLoaded() then LP.CharacterAppearanceLoaded:Wait() end
+	task.wait(0.5)
+	if not alive or c ~= LP.Character then ops = saved; removed = hidden; return end
+	if bareSkin then strip() end
+	for _, name in pairs(hidden) do
+		local a = c:FindFirstChild(name)
+		if a then hideOriginal(a) end
+	end
+	for key, op in pairs(saved) do
+		local ok = pcall(equipAsset, op.id, op.slot, true, op.bundle)
+		if not ok then toast("Falha ao reaplicar " .. op.name, false) end
+	end
+	reweldAll()
+	for grp, col in pairs(colors) do paint(grp, col) end
+	ready = true
+	if current and current.refresh then current.load() end
+	refreshPreview()
+end)
+
+env.LAC_Cleanup = function()
+	alive, ready = false, false
+	for key in pairs(ops) do removeOp(key) end
+	for a in pairs(removed) do pcall(function() a.Parent = LP.Character end) end
+	edits = {}
+	pcall(reweldAll)
+	pcall(restoreColors)
+	for _, c in ipairs(conns) do c:Disconnect() end
+	gui:Destroy()
+end
+
+do
+	tabBar.Size = UDim2.new(1,-12,0,28); tabBar.Position = UDim2.fromOffset(6,36)
+	local subBar = scroller(win, UDim2.new(1,-12,0,26), true); subBar.Position = UDim2.fromOffset(6,67); list(subBar, true)
+	local nav = {
+		{"Loja", {"Acessórios","Roupas","Corpo","Cabeças","Favoritos"}},
+		{"Meu avatar", {"Editor","Cores"}},
+		{"Skins", {"Skins","Jogadores"}},
+	}
+	local titles = {Editor = "Equipados", Skins = "Salvas"}
+	local groupButtons = {}
+	local function openGroup(index)
+		for _, t in pairs(tabs) do t.button.Visible = false end
+		for order, name in ipairs(nav[index][2]) do tabs[name].button.Visible = true; tabs[name].button.LayoutOrder = order end
+		for i, b in ipairs(groupButtons) do b.TextColor3 = i == index and RED or WHITE end
+		tabs[nav[index][2][1]].select()
+	end
+	for _, t in pairs(tabs) do t.button.Parent = subBar; t.button.Size = UDim2.fromOffset(90,24) end
+	for name, text in pairs(titles) do tabs[name].button.Text = text end
+	for i, g in ipairs(nav) do
+		groupButtons[i] = button(tabBar, g[1], UDim2.new(0,110,0,26), function() openGroup(i) end)
+	end
+	openGroup(1)
+end
+
+-- guarda o boneco original e restaura o último visual usado
+task.spawn(function()
+	local c = LP.Character or LP.CharacterAdded:Wait()
+	if not LP:HasAppearanceLoaded() then LP.CharacterAppearanceLoaded:Wait() end
+	c.Archivable = true
+	pristine = c:Clone()
+	for _, d in ipairs(pristine:GetDescendants()) do if d:IsA("LuaSourceContainer") then d:Destroy() end end
+	if store.current then
+		working = true
+		pcall(applySkin, store.current)
+		working = false
+	end
+	ready = true
+end)
+
+toggle()
+toast("Avatar Creator carregado (somente na sua tela).", true)
